@@ -1,3333 +1,957 @@
-/*
- * Glitch Hunter
- * Based on "Evil Glitch" by Giovanni Beltran (@agar3s), js13kGames 2016 (ISC license).
- * Art direction and logo style: Lorena Marquez.
- * Bootstrap, WebGL helpers and build layout adapted from "Behind Asteroids" by Gaëtan Renaudeau (@gre).
- * Adapted for PewPlay: responsive canvas, touch controls, audio unlock, pause on hidden tab.
- */
+/* Glitch Hunter — an original PewPlay twin-stick arena shooter.
+   Patch the repair bot vs geometric glitches and the pylons that summon them.
+   Everything (code, shapes, sounds, texts) is drawn/composed from code. */
 (function () {
+  'use strict';
 
-// ---- lib/geometry.js
+  var W = 960, H = 600;
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+  canvas.width = W; canvas.height = H;
+  var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-function getAngle(p1, p2){
-  return Math.atan2(p2[1] - p1[1], p2[0] - p1[0]);
-}
+  var store = {
+    get: function (k, d) { try { var v = localStorage.getItem('glitch-hunter:' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set: function (k, v) { try { localStorage.setItem('glitch-hunter:' + k, JSON.stringify(v)); } catch (e) { /* private mode */ } }
+  };
+  function dark() { return document.documentElement.getAttribute('data-theme') === 'dark'; }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function dist2(ax, ay, bx, by) { var dx = ax - bx, dy = ay - by; return dx * dx + dy * dy; }
+  function mulberry(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
 
-function getHypo(p1, p2){
-  return Math.sqrt(p1*p1+p2*p2)
-}
+  /* ---------- sound (WebAudio, from code) ---------- */
+  var AC = null, soundOn = store.get('sound', true);
+  function audio() {
+    if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } }
+    if (AC && AC.state === 'suspended') AC.resume();
+    return AC;
+  }
+  function tone(freq, dur, type, vol, slideTo) {
+    if (!soundOn) return;
+    var ac = audio(); if (!ac) return;
+    var o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+    o.type = type || 'square'; o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t + dur);
+    g.gain.setValueAtTime(vol || 0.05, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + dur + 0.02);
+  }
+  function noise(dur, vol) {
+    if (!soundOn) return;
+    var ac = audio(); if (!ac) return;
+    var n = Math.floor(ac.sampleRate * dur), buf = ac.createBuffer(1, n, ac.sampleRate), d = buf.getChannelData(0);
+    for (var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    var src = ac.createBufferSource(), g = ac.createGain(), f = ac.createBiquadFilter();
+    src.buffer = buf; f.type = 'lowpass'; f.frequency.value = 900;
+    g.gain.value = vol || 0.12;
+    src.connect(f); f.connect(g); g.connect(ac.destination); src.start();
+  }
+  var lastShootSnd = 0;
+  var sfx = {
+    shoot: function () { var n = performance.now(); if (n - lastShootSnd > 90) { lastShootSnd = n; tone(880, 0.06, 'square', 0.018, 520); } },
+    pop: function () { tone(420, 0.09, 'triangle', 0.05, 140); },
+    boom: function () { noise(0.35, 0.16); tone(120, 0.3, 'sawtooth', 0.07, 40); },
+    hurt: function () { tone(220, 0.22, 'sawtooth', 0.09, 90); },
+    bit: function () { tone(1320, 0.07, 'sine', 0.04, 1760); },
+    heart: function () { tone(660, 0.12, 'sine', 0.06); setTimeout(function () { tone(990, 0.16, 'sine', 0.06); }, 90); },
+    warp: function () { tone(300, 0.28, 'sine', 0.08, 1400); },
+    clear: function () { [523, 659, 784, 1046].forEach(function (f, i) { setTimeout(function () { tone(f, 0.16, 'triangle', 0.06); }, i * 95); }); }
+  };
 
-// ---- lib/webgl.js
-/*
-* original script from @gre 
-* https://github.com/gre/behind-asteroids/blob/master/src/lib/webgl.sh
-*/
-function glCreateShader (vert, frag) {
-  var handle, type = gl.VERTEX_SHADER, src = vert;
-  handle = gl.createShader(type);
-  gl.shaderSource(handle, src);
-  gl.compileShader(handle);
-  var vertex = handle;
+  /* ---------- game definition ---------- */
+  var MODES = {
+    gentle:    { hearts: 5, speed: 0.85, spawn: 1.25, points: 1,   label: 'Gentle' },
+    classic:   { hearts: 3, speed: 1,    spawn: 1,    points: 1,   label: 'Classic' },
+    overclock: { hearts: 3, speed: 1.18, spawn: 0.85, points: 1.5, label: 'Overclock ×1.5' }
+  };
+  var WAVES = [
+    { name: 'Static',        pylons: 1, kinds: ['shard'],                          trickle: 5.0 },
+    { name: 'Interference',  pylons: 2, kinds: ['shard', 'cube'],                  trickle: 4.6 },
+    { name: 'Cross-talk',    pylons: 2, kinds: ['shard', 'tri', 'cube'],           trickle: 4.6 },
+    { name: 'Feedback',      pylons: 3, kinds: ['shard', 'ring', 'tri', 'cube'],   trickle: 4.2 },
+    { name: 'Overload',      pylons: 3, kinds: ['shard', 'cube', 'tri', 'ring'],   trickle: 3.7 },
+    { name: 'Kernel Panic',  pylons: 1, kinds: ['shard', 'cube', 'tri', 'ring'],   trickle: 3.2, grand: true }
+  ];
+  var KIND = {
+    shard: { r: 14, hp: 1, speed: 114, pts: 10 },
+    cube:  { r: 24, hp: 7, speed: 54,  pts: 40 },
+    tri:   { r: 17, hp: 2, speed: 96,  pts: 25 },
+    ring:  { r: 16, hp: 3, speed: 138, pts: 30 }
+  };
+  var PYLON_SHAPES = ['tri', 'cube', 'hex'];
 
-  type = gl.FRAGMENT_SHADER;
-  src = frag;
-  handle = gl.createShader(type);
-  gl.shaderSource(handle, src);
-  gl.compileShader(handle);
-  var fragment = handle;
+  var mode = store.get('mode', 'classic');
+  if (!MODES[mode]) mode = 'classic';
+  var S = null;            // run state
+  var screen = 'start';    // start | play | pause | over
+  var keys = {};
+  var mouse = { x: W / 2 + 160, y: H / 2, down: false, seen: false };
+  var sticks = { move: null, aim: null };   // touch pointers {id, ox, oy, x, y}
 
+  function newRun(startWave, startScore, loop) {
+    var m = MODES[mode];
+    S = {
+      wave: startWave || 1, loop: loop || 0, score: startScore || 0,
+      hearts: m.hearts, maxHearts: m.hearts, bits: 0, kills: 0, time: 0,
+      player: { x: W / 2, y: H / 2, vx: 0, vy: 0, r: 16, aim: 0, invuln: 0, warpCd: 0, warpT: 0, warpDx: 1, warpDy: 0, fireCd: 0, rapid: 0, slow: false },
+      enemies: [], bullets: [], pylons: [], pickups: [], parts: [], texts: [],
+      trickleT: 2.5, bannerT: 0, waveState: 'fight', waveT: 0, shake: 0, flash: 0
+    };
+    setupWave(S.wave, true);
+  }
 
-  var program = gl.createProgram();
-  gl.attachShader(program, vertex);
-  gl.attachShader(program, fragment);
-  gl.linkProgram(program);
-
-
-  gl.useProgram(program);
-  var p = gl.getAttribLocation(program, "p");
-  gl.enableVertexAttribArray(p);
-  gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
-  return [program];
-}
-function glBindShader (shader) {
-  gl.useProgram(shader[0]);
-}
-function glUniformLocation(shader, name) {
-  return shader[name] || (shader[name] = gl.getUniformLocation(shader[0], name));
-}
-function glCreateTexture () {
-  var tex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  return tex;
-}
-function glSetTexture (t, value) {
-  gl.bindTexture(gl.TEXTURE_2D, t);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, value);
-}
-function glBindTexture (t, unit) {
-  gl.activeTexture(gl.TEXTURE0 + unit);
-  gl.bindTexture(gl.TEXTURE_2D, t);
-  return unit;
-}
-function glCreateFBO () {
-  var handle = gl.createFramebuffer();
-  gl.bindFramebuffer(gl.FRAMEBUFFER, handle);
-  var color = glCreateTexture();
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, color, 0);
-  return [handle, color];
-}
-function glBindFBO (fbo) {
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[0]);
-}
-function glGetFBOTexture (fbo) {
-  return fbo[1];
-}
-
-// PewPlay: resize the color texture of a framebuffer (on window resize)
-function glResizeFBO (fbo, w, h) {
-  gl.bindTexture(gl.TEXTURE_2D, fbo[1]);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-}
-
-
-// ---- lib/jsfxr.js
-/**
- * SfxrParams
- *
- * Copyright 2010 Thomas Vian
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *   http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *
- * @author Thomas Vian
- */
-
- /* eslint-disable */
-
-/** @constructor */
-function SfxrParams() {
-  //--------------------------------------------------------------------------
-  //
-  //  Settings String Methods
-  //
-  //--------------------------------------------------------------------------
-
-  /**
-   * Parses a settings array into the parameters
-   * @param array Array of the settings values, where elements 0 - 23 are
-   *                a: waveType
-   *                b: attackTime
-   *                c: sustainTime
-   *                d: sustainPunch
-   *                e: decayTime
-   *                f: startFrequency
-   *                g: minFrequency
-   *                h: slide
-   *                i: deltaSlide
-   *                j: vibratoDepth
-   *                k: vibratoSpeed
-   *                l: changeAmount
-   *                m: changeSpeed
-   *                n: squareDuty
-   *                o: dutySweep
-   *                p: repeatSpeed
-   *                q: phaserOffset
-   *                r: phaserSweep
-   *                s: lpFilterCutoff
-   *                t: lpFilterCutoffSweep
-   *                u: lpFilterResonance
-   *                v: hpFilterCutoff
-   *                w: hpFilterCutoffSweep
-   *                x: masterVolume
-   * @return If the string successfully parsed
-   */
-  this.ss = function(values)
-  {
-    for ( var i = 0; i < 24; i++ )
-    {
-      this[String.fromCharCode( 97 + i )] = values[i] || 0;
+  function setupWave(wave, fresh) {
+    var def = WAVES[wave - 1];
+    var rng = mulberry(wave * 7919 + S.loop * 104729 + 12345);
+    S.enemies = []; S.bullets = []; S.pickups = []; S.pylons = [];
+    S.waveState = 'fight'; S.waveT = 0; S.trickleT = 3;
+    var p = S.player;
+    p.x = W / 2; p.y = H / 2; p.vx = 0; p.vy = 0; p.invuln = Math.max(p.invuln, 1);
+    var slots = [[150, 120], [810, 120], [150, 480], [810, 480], [480, 105], [480, 495]];
+    // seeded shuffle, keep pylons away from the centre spawn
+    for (var i = slots.length - 1; i > 0; i--) { var j = Math.floor(rng() * (i + 1)); var t = slots[i]; slots[i] = slots[j]; slots[j] = t; }
+    for (var k = 0; k < def.pylons; k++) {
+      var sx = def.grand ? W / 2 : slots[k][0] + (rng() - 0.5) * 60;
+      var sy = def.grand ? 150 : slots[k][1] + (rng() - 0.5) * 50;
+      var hp = def.grand ? 72 : 13 + wave * 3;
+      S.pylons.push({
+        x: sx, y: sy, r: def.grand ? 46 : 30, hp: hp, maxHp: hp,
+        shape: def.grand ? 'hex' : PYLON_SHAPES[(wave + k) % 3],
+        spawnT: 1.2 + k * 0.7, corrupt: def.grand ? 90 : 62, corruptMax: def.grand ? 165 : 118,
+        pulse: rng() * 6.28, flash: 0, grand: !!def.grand
+      });
     }
-
-    // I moved this here from the r(true) function
-    if (this['c'] < .01) {
-      this['c'] = .01;
-    }
-
-    var totalTime = this['b'] + this['c'] + this['e'];
-    if (totalTime < .18) {
-      var multiplier = .18 / totalTime;
-      this['b']  *= multiplier;
-      this['c'] *= multiplier;
-      this['e']   *= multiplier;
-    }
-  }
-}
-
-/**
- * SfxrSynth
- *
- * Copyright 2010 Thomas Vian
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *   http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *
- * @author Thomas Vian
- */
-/** @constructor */
-function SfxrSynth() {
-  // All variables are kept alive through function closures
-
-  //--------------------------------------------------------------------------
-  //
-  //  Sound Parameters
-  //
-  //--------------------------------------------------------------------------
-
-  this._p = new SfxrParams();  // Params instance
-
-  //--------------------------------------------------------------------------
-  //
-  //  Synth Variables
-  //
-  //--------------------------------------------------------------------------
-
-  var _envelopeLength0, // Length of the attack stage
-      _envelopeLength1, // Length of the sustain stage
-      _envelopeLength2, // Length of the decay stage
-
-      _period,          // Period of the wave
-      _maxPeriod,       // Maximum period before sound stops (from minFrequency)
-
-      _slide,           // Note slide
-      _deltaSlide,      // Change in slide
-
-      _changeAmount,    // Amount to change the note by
-      _changeTime,      // Counter for the note change
-      _changeLimit,     // Once the time reaches this limit, the note changes
-
-      _squareDuty,      // Offset of center switching point in the square wave
-      _dutySweep;       // Amount to change the duty by
-
-  //--------------------------------------------------------------------------
-  //
-  //  Synth Methods
-  //
-  //--------------------------------------------------------------------------
-
-  /**
-   * rs the runing variables from the params
-   * Used once at the start (total r) and for the repeat effect (partial r)
-   */
-  this.r = function() {
-    // Shorter reference
-    var p = this._p;
-
-    _period       = 100 / (p['f'] * p['f'] + .001);
-    _maxPeriod    = 100 / (p['g']   * p['g']   + .001);
-
-    _slide        = 1 - p['h'] * p['h'] * p['h'] * .01;
-    _deltaSlide   = -p['i'] * p['i'] * p['i'] * .000001;
-
-    if (!p['a']) {
-      _squareDuty = .5 - p['n'] / 2;
-      _dutySweep  = -p['o'] * .00005;
-    }
-
-    _changeAmount =  1 + p['l'] * p['l'] * (p['l'] > 0 ? -.9 : 10);
-    _changeTime   = 0;
-    _changeLimit  = p['m'] == 1 ? 0 : (1 - p['m']) * (1 - p['m']) * 20000 + 32;
+    if (!fresh) saveContinue();
+    banner('Wave ' + wave + ' — ' + def.name);
+    announce('Wave ' + wave + ', ' + def.name + '. ' + def.pylons + (def.pylons === 1 ? ' pylon' : ' pylons') + ' to smash.');
+    updateHud(true);
   }
 
-  // I split the r() function into two functions for better readability
-  this.tr = function() {
-    this.r();
-
-    // Shorter reference
-    var p = this._p;
-
-    // Calculating the length is all that remained here, everything else moved somewhere
-    _envelopeLength0 = p['b']  * p['b']  * 100000;
-    _envelopeLength1 = p['c'] * p['c'] * 100000;
-    _envelopeLength2 = p['e']   * p['e']   * 100000 + 12;
-    // Full length of the volume envelop (and therefore sound)
-    // Make sure the length can be divided by 3 so we will not need the padding "==" after base64 encode
-    return ((_envelopeLength0 + _envelopeLength1 + _envelopeLength2) / 3 | 0) * 3;
+  function saveContinue() {
+    store.set('continue', { mode: mode, wave: S.wave, score: S.score, loop: S.loop });
+    var far = store.get('furthest', 0);
+    if (S.wave > far) store.set('furthest', S.wave);
+  }
+  function saveBest() {
+    var best = store.get('best', {});
+    if (!best[mode] || S.score > best[mode]) { best[mode] = S.score; store.set('best', best); }
   }
 
-  /**
-   * Writes the wave to the supplied buffer ByteArray
-   * @param buffer A ByteArray to write the wave to
-   * @return If the wave is finished
-   */
-  this.sw = function(buffer, length) {
-    // Shorter reference
-    var p = this._p;
-
-    // If the filters are active
-    var _filters = p['s'] != 1 || p['v'],
-        // Cutoff multiplier which adjusts the amount the wave position can move
-        _hpFilterCutoff = p['v'] * p['v'] * .1,
-        // Speed of the high-pass cutoff multiplier
-        _hpFilterDeltaCutoff = 1 + p['w'] * .0003,
-        // Cutoff multiplier which adjusts the amount the wave position can move
-        _lpFilterCutoff = p['s'] * p['s'] * p['s'] * .1,
-        // Speed of the low-pass cutoff multiplier
-        _lpFilterDeltaCutoff = 1 + p['t'] * .0001,
-        // If the low pass filter is active
-        _lpFilterOn = p['s'] != 1,
-        // masterVolume * masterVolume (for quick calculations)
-        _masterVolume = p['x'] * p['x'],
-        // Minimum frequency before stopping
-        _minFreqency = p['g'],
-        // If the phaser is active
-        _phaser = p['q'] || p['r'],
-        // Change in phase offset
-        _phaserDeltaOffset = p['r'] * p['r'] * p['r'] * .2,
-        // Phase offset for phaser effect
-        _phaserOffset = p['q'] * p['q'] * (p['q'] < 0 ? -1020 : 1020),
-        // Once the time reaches this limit, some of the    iables are r
-        _repeatLimit = p['p'] ? ((1 - p['p']) * (1 - p['p']) * 20000 | 0) + 32 : 0,
-        // The punch factor (louder at begining of sustain)
-        _sustainPunch = p['d'],
-        // Amount to change the period of the wave by at the peak of the vibrato wave
-        _vibratoAmplitude = p['j'] / 2,
-        // Speed at which the vibrato phase moves
-        _vibratoSpeed = p['k'] * p['k'] * .01,
-        // The type of wave to generate
-        _waveType = p['a'];
-
-    var _envelopeLength      = _envelopeLength0,     // Length of the current envelope stage
-        _envelopeOverLength0 = 1 / _envelopeLength0, // (for quick calculations)
-        _envelopeOverLength1 = 1 / _envelopeLength1, // (for quick calculations)
-        _envelopeOverLength2 = 1 / _envelopeLength2; // (for quick calculations)
-
-    // Damping muliplier which restricts how fast the wave position can move
-    var _lpFilterDamping = 5 / (1 + p['u'] * p['u'] * 20) * (.01 + _lpFilterCutoff);
-    if (_lpFilterDamping > .8) {
-      _lpFilterDamping = .8;
-    }
-    _lpFilterDamping = 1 - _lpFilterDamping;
-
-    var _finished = false,     // If the sound has finished
-        _envelopeStage    = 0, // Current stage of the envelope (attack, sustain, decay, end)
-        _envelopeTime     = 0, // Current time through current enelope stage
-        _envelopeVolume   = 0, // Current volume of the envelope
-        _hpFilterPos      = 0, // Adjusted wave position after high-pass filter
-        _lpFilterDeltaPos = 0, // Change in low-pass wave position, as allowed by the cutoff and damping
-        _lpFilterOldPos,       // Previous low-pass wave position
-        _lpFilterPos      = 0, // Adjusted wave position after low-pass filter
-        _periodTemp,           // Period modified by vibrato
-        _phase            = 0, // Phase through the wave
-        _phaserInt,            // Integer phaser offset, for bit maths
-        _phaserPos        = 0, // Position through the phaser buffer
-        _pos,                  // Phase expresed as a Number from 0-1, used for fast sin approx
-        _repeatTime       = 0, // Counter for the repeats
-        _sample,               // Sub-sample calculated 8 times per actual sample, averaged out to get the super sample
-        _superSample,          // Actual sample writen to the wave
-        _vibratoPhase     = 0; // Phase through the vibrato sine wave
-
-    // Buffer of wave values used to create the out of phase second wave
-    var _phaserBuffer = new Array(1024),
-        // Buffer of random values used to generate noise
-        _noiseBuffer  = new Array(32);
-    for (var i = _phaserBuffer.length; i--; ) {
-      _phaserBuffer[i] = 0;
-    }
-    for (var i = _noiseBuffer.length; i--; ) {
-      _noiseBuffer[i] = getRandomValue(2,-1);
-    }
-
-    for (var i = 0; i < length; i++) {
-      if (_finished) {
-        return i;
-      }
-
-      // Repeats every _repeatLimit times, partially rting the sound parameters
-      if (_repeatLimit) {
-        if (++_repeatTime >= _repeatLimit) {
-          _repeatTime = 0;
-          this.r();
-        }
-      }
-
-      // If _changeLimit is reached, shifts the pitch
-      if (_changeLimit) {
-        if (++_changeTime >= _changeLimit) {
-          _changeLimit = 0;
-          _period *= _changeAmount;
-        }
-      }
-
-      // Acccelerate and apply slide
-      _slide += _deltaSlide;
-      _period *= _slide;
-
-      // Checks for frequency getting too low, and stops the sound if a minFrequency was set
-      if (_period > _maxPeriod) {
-        _period = _maxPeriod;
-        if (_minFreqency > 0) {
-          _finished = true;
-        }
-      }
-
-      _periodTemp = _period;
-
-      // Applies the vibrato effect
-      if (_vibratoAmplitude > 0) {
-        _vibratoPhase += _vibratoSpeed;
-        _periodTemp *= 1 + Math.sin(_vibratoPhase) * _vibratoAmplitude;
-      }
-
-      _periodTemp |= 0;
-      if (_periodTemp < 8) {
-        _periodTemp = 8;
-      }
-
-      // Sweeps the square duty
-      if (!_waveType) {
-        _squareDuty += _dutySweep;
-        if (_squareDuty < 0) {
-          _squareDuty = 0;
-        } else if (_squareDuty > .5) {
-          _squareDuty = .5;
-        }
-      }
-
-      // Moves through the different stages of the volume envelope
-      if (++_envelopeTime > _envelopeLength) {
-        _envelopeTime = 0;
-
-        switch (++_envelopeStage)  {
-          case 1:
-            _envelopeLength = _envelopeLength1;
-            break;
-          case 2:
-            _envelopeLength = _envelopeLength2;
-        }
-      }
-
-      // Sets the volume based on the position in the envelope
-      switch (_envelopeStage) {
-        case 0:
-          _envelopeVolume = _envelopeTime * _envelopeOverLength0;
-          break;
-        case 1:
-          _envelopeVolume = 1 + (1 - _envelopeTime * _envelopeOverLength1) * 2 * _sustainPunch;
-          break;
-        case 2:
-          _envelopeVolume = 1 - _envelopeTime * _envelopeOverLength2;
-          break;
-        case 3:
-          _envelopeVolume = 0;
-          _finished = true;
-      }
-
-      // Moves the phaser offset
-      if (_phaser) {
-        _phaserOffset += _phaserDeltaOffset;
-        _phaserInt = _phaserOffset | 0;
-        if (_phaserInt < 0) {
-          _phaserInt = -_phaserInt;
-        } else if (_phaserInt > 1023) {
-          _phaserInt = 1023;
-        }
-      }
-
-      // Moves the high-pass filter cutoff
-      if (_filters && _hpFilterDeltaCutoff) {
-        _hpFilterCutoff *= _hpFilterDeltaCutoff;
-        if (_hpFilterCutoff < .00001) {
-          _hpFilterCutoff = .00001;
-        } else if (_hpFilterCutoff > .1) {
-          _hpFilterCutoff = .1;
-        }
-      }
-
-      _superSample = 0;
-      for (var j = 8; j--; ) {
-        // Cycles through the period
-        _phase++;
-        if (_phase >= _periodTemp) {
-          _phase %= _periodTemp;
-
-          // Generates new random noise for this period
-          if (_waveType == 3) {
-            for (var n = _noiseBuffer.length; n--; ) {
-              _noiseBuffer[n] = getRandomValue(2,-1);
-            }
-          }
-        }
-
-        // Gets the sample from the oscillator
-        switch (_waveType) {
-          case 0: // Square wave
-            _sample = ((_phase / _periodTemp) < _squareDuty) ? .5 : -.5;
-            break;
-          case 1: // Saw wave
-            _sample = 1 - _phase / _periodTemp * 2;
-            break;
-          case 2: // Sine wave (fast and accurate approx)
-            _pos = _phase / _periodTemp;
-            _pos = (_pos > .5 ? _pos - 1 : _pos) * 6.28318531;
-            _sample = 1.27323954 * _pos + .405284735 * _pos * _pos * (_pos < 0 ? 1 : -1);
-            _sample = .225 * ((_sample < 0 ? -1 : 1) * _sample * _sample  - _sample) + _sample;
-            break;
-          case 3: // Noise
-            _sample = _noiseBuffer[Math.abs(_phase * 32 / _periodTemp | 0)];
-        }
-
-        // Applies the low and high pass filters
-        if (_filters) {
-          _lpFilterOldPos = _lpFilterPos;
-          _lpFilterCutoff *= _lpFilterDeltaCutoff;
-          if (_lpFilterCutoff < 0) {
-            _lpFilterCutoff = 0;
-          } else if (_lpFilterCutoff > .1) {
-            _lpFilterCutoff = .1;
-          }
-
-          if (_lpFilterOn) {
-            _lpFilterDeltaPos += (_sample - _lpFilterPos) * _lpFilterCutoff;
-            _lpFilterDeltaPos *= _lpFilterDamping;
-          } else {
-            _lpFilterPos = _sample;
-            _lpFilterDeltaPos = 0;
-          }
-
-          _lpFilterPos += _lpFilterDeltaPos;
-
-          _hpFilterPos += _lpFilterPos - _lpFilterOldPos;
-          _hpFilterPos *= 1 - _hpFilterCutoff;
-          _sample = _hpFilterPos;
-        }
-
-        // Applies the phaser effect
-        if (_phaser) {
-          _phaserBuffer[_phaserPos % 1024] = _sample;
-          _sample += _phaserBuffer[(_phaserPos - _phaserInt + 1024) % 1024];
-          _phaserPos++;
-        }
-
-        _superSample += _sample;
-      }
-
-      // Averages out the super samples and applies volumes
-      _superSample *= .125 * _envelopeVolume * _masterVolume;
-
-      // Clipping if too loud
-      buffer[i] = _superSample >= 1 ? 32767 : _superSample <= -1 ? -32768 : _superSample * 32767 | 0;
-    }
-
-    return length;
+  function spawnEnemy(kind, x, y) {
+    if (S.enemies.length >= 30) return null;
+    var k = KIND[kind];
+    var e = {
+      kind: kind, x: x, y: y, vx: 0, vy: 0, r: k.r, hp: k.hp, maxHp: k.hp,
+      phase: Math.random() * 6.28, state: 'stalk', stateT: 0.9 + Math.random() * 0.5,
+      aimX: 0, aimY: 0, flash: 0, spin: Math.random() * 6.28
+    };
+    S.enemies.push(e);
+    burst(x, y, 6, '#ff5d8f', 90);
+    return e;
   }
-}
-
-// Adapted from http://codebase.es/riffwave/
-var synth = new SfxrSynth();
-// PewPlay: returns the WAV file as an ArrayBuffer (decoded later, after the audio unlock)
-function jsfxr (settings) {
-  // Initialize SfxrParams
-  synth._p.ss(settings);
-  // Synthesize Wave
-  var envelopeFullLength = synth.tr();
-  var data = new Uint8Array(((envelopeFullLength + 1) / 2 | 0) * 4 + 44);
-
-  var used = synth.sw(new Uint16Array(data.buffer, 44), envelopeFullLength) * 2;
-
-  var dv = new Uint32Array(data.buffer, 0, 44);
-  // Initialize header
-  dv[0] = 0x46464952; // "RIFF"
-  dv[1] = used + 36;  // put total size here
-  dv[2] = 0x45564157; // "WAVE"
-  dv[3] = 0x20746D66; // "fmt "
-  dv[4] = 0x00000010; // size of the following
-  dv[5] = 0x00010001; // Mono: 1 channel, PCM format
-  dv[6] = 0x0000AC44; // 44,100 samples per second
-  dv[7] = 0x00015888; // byte rate: two bytes per sample
-  dv[8] = 0x00100002; // 16 bits per sample, aligned on every two bytes
-  dv[9] = 0x61746164; // "data"
-  dv[10] = used;      // put number of samples here
-
-  return data.buffer.slice(0, used + 44);
-}
-
-
-// ---- lib/TinyMusic.js
-/*
- * Private stuffz
- */
-
-var enharmonics = 'B#-C|C#-Db|D|D#-Eb|E-Fb|E#-F|F#-Gb|G|G#-Ab|A|A#-Bb|B-Cb',
-  middleC = 440 * Math.pow( Math.pow( 2, 1 / 12 ), -9 ),
-  numeric = /^[0-9.]+$/,
-  octaveOffset = 4,
-  space = /\s+/,
-  num = /(\d+)/,
-  offsets = {};
-
-// populate the offset lookup (note distance from C, in semitones)
-enharmonics.split('|').forEach(function( val, i ) {
-  val.split('-').forEach(function( note ) {
-    offsets[ note ] = i;
-  });
-});
-
-/*
- * Note class
- *
- * new Note ('A4 q') === 440Hz, quarter note
- * new Note ('- e') === 0Hz (basically a rest), eigth note
- * new Note ('A4 es') === 440Hz, dotted eighth note (eighth + sixteenth)
- * new Note ('A4 0.0125') === 440Hz, 32nd note (or any arbitrary
- * divisor/multiple of 1 beat)
- *
- */
-
-// create a new Note instance from a string
-function Note( str ) {
-  var couple = str.split( space );
-  // frequency, in Hz
-  this.frequency = Note.getFrequency( couple[ 0 ] ) || 0;
-  // duration, as a ratio of 1 beat (quarter note = 1, half note = 0.5, etc.)
-  this.duration = Note.getDuration( couple[ 1 ] ) || 0;
-}
-
-// convert a note name (e.g. 'A4') to a frequency (e.g. 440.00)
-Note.getFrequency = function( name ) {
-  var couple = name.split( num ),
-    distance = offsets[ couple[ 0 ] ],
-    octaveDiff = ( couple[ 1 ] || octaveOffset ) - octaveOffset,
-    freq = middleC * Math.pow( Math.pow( 2, 1 / 12 ), distance );
-  return freq * Math.pow( 2, octaveDiff );
-};
-
-// convert a duration string (e.g. 'q') to a number (e.g. 1)
-// also accepts numeric strings (e.g '0.125')
-// and compund durations (e.g. 'es' for dotted-eight or eighth plus sixteenth)
-Note.getDuration = function( symbol ) {
-  return numeric.test( symbol ) ? parseFloat( symbol ) :
-    symbol.toLowerCase().split('').reduce(function( prev, curr ) {
-      return prev + ( curr === 'w' ? 4 : curr === 'h' ? 2 :
-        curr === 'q' ? 1 : curr === 'e' ? 0.5 :
-        curr === 's' ? 0.25 : 0 );
-    }, 0 );
-};
-
-/*
- * Sequence class
- */
-
-// create a new Sequence
-function Sequence( ac, tempo, arr ) {
-  this.ac = ac || new AudioContext();
-  this.createFxNodes();
-  this.tempo = tempo || 120;
-  this.loop = true;
-  this.smoothing = 0;
-  this.staccato = 0;
-  this.notes = [];
-  this.push.apply( this, arr || [] );
-}
-
-// create gain and EQ nodes, then connect 'em
-Sequence.prototype.createFxNodes = function() {
-  var eq = [ [ 'bass', 100 ], [ 'mid', 1000 ], [ 'treble', 2500 ] ],
-    prev = this.gain = this.ac.createGain();
-  eq.forEach(function( config, filter ) {
-    filter = this[ config[ 0 ] ] = this.ac.createBiquadFilter();
-    filter.type = 'peaking';
-    filter.frequency.value = config[ 1 ];
-    prev.connect( prev = filter );
-  }.bind( this ));
-  prev.connect( musicOut || this.ac.destination ); // PewPlay: through the master (mute) gain
-  return this;
-};
-
-// accepts Note instances or strings (e.g. 'A4 e')
-Sequence.prototype.push = function() {
-  Array.prototype.forEach.call( arguments, function( note ) {
-    this.notes.push( note instanceof Note ? note : new Note( note ) );
-  }.bind( this ));
-  return this;
-};
-
-// create a custom waveform as opposed to "sawtooth", "triangle", etc
-Sequence.prototype.createCustomWave = function( real, imag ) {
-  // Allow user to specify only one array and dupe it for imag.
-  if ( !imag ) {
-    imag = real;
+  function spawnFromEdge(kind) {
+    var side = Math.floor(Math.random() * 4), x, y;
+    if (side === 0) { x = 30 + Math.random() * (W - 60); y = 26; }
+    else if (side === 1) { x = 30 + Math.random() * (W - 60); y = H - 26; }
+    else if (side === 2) { x = 26; y = 30 + Math.random() * (H - 60); }
+    else { x = W - 26; y = 30 + Math.random() * (H - 60); }
+    if (dist2(x, y, S.player.x, S.player.y) < 190 * 190) { x = W - x; y = H - y; }
+    spawnEnemy(kind, x, y);
+  }
+  function pickKind(def) {
+    // weighted: shards common, heavies rarer
+    var pool = [];
+    def.kinds.forEach(function (k) { pool.push(k); if (k === 'shard') pool.push(k, k); if (k === 'tri' || k === 'ring') pool.push(k); });
+    return pool[Math.floor(Math.random() * pool.length)];
   }
 
-  // Wave type must be custom to apply period wave.
-  this.waveType = 'custom';
-
-  // Reset customWave
-  this.customWave = [ new Float32Array( real ), new Float32Array( imag ) ];
-};
-
-// recreate the oscillator node (happens on every play)
-Sequence.prototype.createOscillator = function() {
-  this.stop();
-  this.osc = this.ac.createOscillator();
-
-  // customWave should be an array of Float32Arrays. The more elements in
-  // each Float32Array, the dirtier (saw-like) the wave is
-  if ( this.customWave ) {
-    this.osc.setPeriodicWave(
-      this.ac.createPeriodicWave.apply( this.ac, this.customWave )
-    );
-  } else {
-    this.osc.type = this.waveType || 'square';
-  }
-
-  this.osc.connect( this.gain );
-  return this;
-};
-
-// schedules this.notes[ index ] to play at the given time
-// returns an AudioContext timestamp of when the note will *end*
-Sequence.prototype.scheduleNote = function( index, when ) {
-  var duration = 60 / this.tempo * this.notes[ index ].duration,
-    cutoff = duration * ( 1 - ( this.staccato || 0 ) );
-
-  this.setFrequency( this.notes[ index ].frequency, when );
-
-  if ( this.smoothing && this.notes[ index ].frequency ) {
-    this.slide( index, when, cutoff );
-  }
-
-  this.setFrequency( 0, when + cutoff );
-  return when + duration;
-};
-
-// get the next note
-Sequence.prototype.getNextNote = function( index ) {
-  return this.notes[ index < this.notes.length - 1 ? index + 1 : 0 ];
-};
-
-// how long do we wait before beginning the slide? (in seconds)
-Sequence.prototype.getSlideStartDelay = function( duration ) {
-  return duration - Math.min( duration, 60 / this.tempo * this.smoothing );
-};
-
-// slide the note at <index> into the next note at the given time,
-// and apply staccato effect if needed
-Sequence.prototype.slide = function( index, when, cutoff ) {
-  var next = this.getNextNote( index ),
-    start = this.getSlideStartDelay( cutoff );
-  this.setFrequency( this.notes[ index ].frequency, when + start );
-  this.rampFrequency( next.frequency, when + cutoff );
-  return this;
-};
-
-// set frequency at time
-Sequence.prototype.setFrequency = function( freq, when ) {
-  this.osc.frequency.setValueAtTime( freq, when );
-  return this;
-};
-
-// ramp to frequency at time
-Sequence.prototype.rampFrequency = function( freq, when ) {
-  this.osc.frequency.linearRampToValueAtTime( freq, when );
-  return this;
-};
-
-// run through all notes in the sequence and schedule them
-Sequence.prototype.play = function( when ) {
-  when = typeof when === 'number' ? when : this.ac.currentTime;
-  this.createOscillator();
-  this.osc.start( when );
-
-  this.notes.forEach(function( note, i ) {
-    when = this.scheduleNote( i, when );
-  }.bind( this ));
-
-  this.osc.stop( when );
-  this.osc.onended = this.loop ? this.play.bind( this, when ) : null;
-
-  return this;
-};
-
-// stop playback, null out the oscillator, cancel parameter automation
-Sequence.prototype.stop = function() {
-  if ( this.osc ) {
-    this.osc.onended = null;
-    this.osc.disconnect();
-    this.osc = null;
-  }
-  return this;
-};
-
-
-// ---- lib/font.js
-/**
-* custom font 14 segment letter
-*/
-var mapLetters = '0123456789?abcdefghijklmnopqrstuvwxyz .-\'/';
-var letters = [8767,518,1115,1039,1126,1133,1149,7,1151,1135,5123,1143,5391,57,4367,121,113,1085,1142,4361,30,2672,56,694,2230,63,1139,2111,3187,1133,4353,62,8752,10294,10880,4736,8713,0,16,1088,256,8704];
-
-function drawSegment(xi,yi,offsetX,offsetY){
-  ctx.moveTo(xi,yi);
-  ctx.lineTo(xi+offsetX,yi+offsetY);
-}
-
-function drawLetter14Segments(letter, x, y, size){
-  var size4 = size-4;
-  var size24 = size/2-4;
-  // *****
-  // |\|/|
-  // -- --
-  // |\|/|
-  // *****
-  if(letter&1){
-    drawSegment(x+2, y-1,size4, 0);
-  }
-  // ---
-  // |\/*
-  //  --
-  // |\/|
-  // ---
-  if(letter&2){
-    drawSegment(size+x+1, y,0, size-1);
-  }
-  // ---
-  // |\/|
-  //  --
-  // |\/*
-  // ---
-  if(letter&4){
-    drawSegment(size+x+1, size+y+1,0, size-1);
-  }
-  // ---
-  // |\/|
-  //  --
-  // |\/|
-  // ***
-  if(letter&8){
-    drawSegment(x+2, size*2+y+1,size4, 0);
-  }
-  // ---
-  // |\/|
-  //  --
-  // *\/|
-  // ---
-  if(letter&16){
-    drawSegment(x-1, y+size+1,0, size-1);
-  }
-  // ---
-  // *\/|
-  //  --
-  // |\/|
-  // ---
-  if(letter&32){
-    drawSegment(x-1, y,0, size-1);
-  }
-  // ---
-  // |\/|
-  //  *-
-  // |\/|
-  // ---
-  if(letter&64){
-    drawSegment(x+2, size+y,size24, 0);
-  }
-  // ---
-  // |*/|
-  //  --
-  // |/|\|
-  // ---
-  if(letter&128){
-    drawSegment(x+2, y+2,size24, size4);
-  }
-  // -----
-  // |\*/|
-  // -- --
-  // |/|\|
-  // -----
-  if(letter&256){
-    drawSegment(size/2+x, y+2,0, size4);
-  }
-  // -----
-  // |\|*|
-  // -- --
-  // |/|\|
-  // -----
-  if(letter&512){
-    drawSegment(size+x-2, y+2,-size24, size4);
-    //drawSegment(size/2+x+2, size+y-2,size24, size+4);
-  }
-  // -----
-  // |\|/|
-  // -- **
-  // |/|\|
-  // -----
-  if(letter&1024){
-    drawSegment(size/2+x+2, size+y,size24, 0);
-  }
-  // -----
-  // |\|/|
-  // -- --
-  // |/|*|
-  // -----
-  if(letter&2048){
-    drawSegment(size/2+x+2, size+y+2,size24, size4);
-  }
-  // -----
-  // |\|/|
-  // -- --
-  // |/*\|
-  // -----
-  if(letter&4096){
-    drawSegment(size/2+x, size+y+2,0, size4);
-  }
-  // -----
-  // |\|/|
-  // -- --
-  // |*|\|
-  // -----
-  if(letter&8192){
-    drawSegment(x+2, size*2+y-2,size24, -size+4);
-  }
-}
-function drawWord(word, x, y, size, colorIndex, spacing){
-  ctx.save();
-  ctx.beginPath();
-  setContextAtrribute(colorIndex);
-  for (var i = 0; i < word.length; i++) {
-    drawLetter14Segments(letters[mapLetters.indexOf(word[i])], shakeScreen[0]+x-(size+spacing)*(word.length-i), shakeScreen[1]+y, size);
-  }
-  ctx.closePath();
-  ctx.stroke();
-  ctx.restore();
-}
-function drawWordCenter(word, x, y, size, colorIndex,spacing){
-  x += (size+spacing)*word.length/2
-  drawWord(word, x, y, size, colorIndex, spacing)
-}
-function drawWordLeft(word, x, y, size, colorIndex, spacing){
-  x += (size+spacing)*word.length;
-  drawWord(word, x, y, size, colorIndex, spacing)
-}
-var wordAligns=[drawWordCenter,drawWord];
-
-function displayWord(word, x, y, size, colorIndexes, side, width){
-  width = width||colorIndexes.length;
-  side = side||0;
-  var spacing = size<25?10:size*0.5;
-  for (var i = 0; i < width; i++) {
-    wordAligns[side](word, x+i, y+i, size, colorIndexes[i]||colorIndexes[0], spacing);
-  }
-}
-
-// PewPlay: largest size <= maxSize for which the word fits in maxWidth logical pixels
-function fitWordSize(word, maxSize, maxWidth){
-  var n = Math.max(1, word.length);
-  var size = maxSize;
-  if (size >= 25 && n * size * 1.5 > maxWidth) size = maxWidth / (n * 1.5);
-  if (size < 25 && n * (size + 10) > maxWidth) size = maxWidth / n - 10;
-  return Math.max(4, size);
-}
-
-
-// ---- lib/ease.js
-//ease functions from http://gizma.com/easing
-var linearTween = function (t, b, c, d) {
-  return c*t/d + b;
-};
-var easeInQuad = function (t, b, c, d) {
-  t /= d;
-  return c*t*t + b;
-};
-var easeOutQuad = function (t, b, c, d) {
-  t /= d;
-  return -c * t*(t-2) + b;
-};
-
-var easeOutCirc = function (t, b, c, d) {
-  t /= d;
-  t--;
-  return c * Math.sqrt(1 - t*t) + b;
-};
-
-// ---- lib/spatialhashing.js
-// custom spatialhashing implementation
-
-var spatialhashing = {};
-var ceilHeight = 84;
-function getHashItem(item){
-  return Math.round(item[0]/ceilHeight)+'-'+Math.round(item[1]/ceilHeight);
-}
-/* add element to spatialhash*/
-function addItem(item){
-  var hash = getHashItem(item);
-  spatialhashing[hash]=spatialhashing[hash]||[];
-  spatialhashing[hash].push(item);
-}
-
-function getHash(x,y){
-  return getHashItem([x, y]);
-}
-/* return elements that collides with element*/
-/* only the first element that collides*/
-function collideElements(item){
-  var list = {};
-  var elements = [];
-  for (var i = 0; i < 9; i++) {
-    var hash = getHash(item[0]+(i%3-1)*ceilHeight, item[1]+(~~(i/3)-1)*ceilHeight);
-    if(!list[hash]){
-      list[hash]=1;
-      var elements = spatialhashing[hash];
-      for (var i = 0; elements&&i < elements.length; i++) {
-        if(getHypo(item[1]-elements[i][1], item[0]-elements[i][0])<elements[i][2]+item[2]){
-          return elements[i]
-        }
-      }
+  function burst(x, y, n, color, speed) {
+    if (reduced) n = Math.ceil(n / 3);
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * 6.283, s = (0.3 + Math.random() * 0.7) * (speed || 160);
+      S.parts.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, t: 0, life: 0.35 + Math.random() * 0.4, color: color, r: 2 + Math.random() * 3 });
     }
   }
-
-}
-
-// ---- shaders
-var BADCOLOR_FRAG = `
-precision highp float;
-uniform vec2 dim;
-uniform sampler2D tex;
-varying vec2 uv;
-uniform float time;
-uniform vec3 colors;
-
-// bad color
-// play with rand,
-// and colors to display, rgb, rb, rg, gb, r, g, b
-// this glitch requires a black cortain like the one in gameover
-void main (){
-  float rand = sin(time);
-  vec4 col = texture2D(tex, uv);
-  vec4 col_r = texture2D(tex, uv + vec2((-15. / dim.x), 0));
-  vec4 col_l = texture2D(tex, uv + vec2((15. / dim.x), 0));
-  vec4 col_g = texture2D(tex, uv + vec2((-7.5 / dim.x), 0));
-  if(colors.r==1.){
-    col.r = col.r + col_l.r * max(1., sin(uv.y * dim.y * 1.2)) * rand;
+  function floatText(x, y, text, color) {
+    S.texts.push({ x: x, y: y, text: text, color: color || '#ffd166', t: 0 });
   }
-  if(colors.g==1.){
-   col.b = col.b + col_r.b * max(1., sin(uv.y * dim.y * 1.2)) * rand;
+  function addScore(pts, x, y) {
+    var v = Math.round(pts * MODES[mode].points);
+    S.score += v;
+    if (x !== undefined) floatText(x, y, '+' + v);
+    updateHud();
   }
-  if(colors.b==1.){
-   col.g = col.g + col_g.g * max(1., sin(uv.y * dim.y * 1.2)) * rand;
-  }
-   gl_FragColor.rgba = col.rgba;
-}`;
-var CRT_FRAG = `
-precision highp float;
-uniform vec2 dim;
-uniform sampler2D tex;
-varying vec2 uv;
-uniform float time;
-uniform vec3 colors;
 
-void main() {
-    vec2 coord = uv * dim;
-    coord -= dim/2.;
-    float dis = length(coord);
-    if (dis < 600.) {
-        float percent = dis / 600.;
-        coord *= mix(1., smoothstep(0.0, 600. / dis, percent), .125);
+  /* ---------- update ---------- */
+  function moveInput() {
+    var dx = 0, dy = 0;
+    if (keys.ArrowLeft || keys.KeyA) dx -= 1;
+    if (keys.ArrowRight || keys.KeyD) dx += 1;
+    if (keys.ArrowUp || keys.KeyW) dy -= 1;
+    if (keys.ArrowDown || keys.KeyS) dy += 1;
+    if (sticks.move) {
+      var sx = sticks.move.x - sticks.move.ox, sy = sticks.move.y - sticks.move.oy;
+      var len = Math.hypot(sx, sy);
+      if (len > 8) { dx = sx / len; dy = sy / len; }
     }
-    coord += dim/2.;
-    vec4 color = texture2D(tex, coord / dim);
-
-    float dist = distance(uv, vec2(.5, .5));
-    color.rgb *= smoothstep(.8, .2*.8, dist);
-
-    gl_FragColor = color;
-
-}
-`;
-var CUT_FRAG = `
-precision highp float;
-uniform vec2 dim;
-uniform sampler2D tex;
-varying vec2 uv;
-uniform float time;
-uniform vec3 colors;
-
-// cut slide nice glitch!
-// play with rand and val1 val2 
-void main (){
-   float val1 = 5.;
-   float val2 = .5;
-   vec2 pos = uv * dim;
-   vec2 posOffset = pos + vec2(floor(sin(pos.y / val1 * time + time * time)) * val2 * time, 0);
-   posOffset = posOffset / dim;
-   vec4 col = texture2D(tex, posOffset);
-   gl_FragColor.rgba = col.rgba;
-}`;
-var GLOW_FRAG = `
-precision highp float;
-uniform vec2 dim;
-uniform sampler2D tex;
-varying vec2 uv;
-uniform float time;
-uniform vec3 colors;
-
-void main (){ 
-   vec2 pos = uv * dim;
-   vec4 col = texture2D(tex, uv);
-   vec4 gws = vec4(.0);
-   float rand = .02*sin(time)+.3;
-   float weight = .03;
-   
-   vec4 col_r = texture2D(tex, uv + vec2((-15. / dim.x) * rand, 0));
-   //glow
-   for (int i = 0; i <9; i++) {
-     float miw = float(mod(float(i), 4.));
-     float idw = float(i / 3);
-     vec2 v1 = vec2(pos.x + miw, pos.y + idw);
-     vec2 v2 = vec2(pos.x - miw, pos.y + idw);
-     vec2 v3 = vec2(pos.x + miw, pos.y - idw);
-     vec2 v4 = vec2(pos.x - miw, pos.y - idw);
-     gws += texture2D(tex, v1 / dim) * weight;
-     gws += texture2D(tex, v2 / dim) * weight;
-     gws += texture2D(tex, v3 / dim) * weight;
-     gws += texture2D(tex, v4 / dim) * weight;
-   }
-   col += gws;
-   // chromatic distorsion 
-   vec4 col_l = texture2D(tex, uv + vec2((8. / dim.x) * rand, 0));
-   vec4 col_g = texture2D(tex, uv + vec2((-7.5 / dim.x) * rand, 0));
-   float val = max(1., sin(uv.y * dim.y * 1.2) * 2.5) * rand;
-   col.r = col.r + col_l.r * val;
-   col.b = col.b + col_r.b * val;
-   col.g = col.g + col_g.g * val;
-
-   // Noise color using random number
-   vec2 pos2 = uv*sin(time);
-   float r = fract(sin(dot(pos2.xy ,vec2(12.,78.))) * 43758.);
-   vec3 noise = vec3(r);
-   col.rgb = mix(col.rgb, noise, .015);
-
-
-
-   gl_FragColor.rgba = col;
-}
-`;
-var SLIT_FRAG = `
-precision highp float;
-uniform vec2 dim;
-uniform sampler2D tex;
-varying vec2 uv;
-uniform float time;
-uniform vec3 colors;
-
-// SlitScanFilter
-// play with time
-void main (){
-   vec2 pos = uv * dim;
-   vec2 texCoord = vec2(3.+floor(pos.x/time)*time ,pos.y);
-   vec4 col = texture2D(tex, texCoord / dim);
-   gl_FragColor.rgba = col.rgba;
-} 
-`;
-var SWELL_FRAG = `
-precision highp float;
-uniform vec2 dim;
-uniform sampler2D tex;
-varying vec2 uv;
-uniform float time;
-uniform vec3 colors;
-
-// effects for enemies, totems and corruption
-void main (){
-   vec4 col_s = texture2D(tex, uv);
-   if(time==.0){
-   	gl_FragColor.rgba = col_s.bgra;
-   }else{
-   	gl_FragColor.rgba = col_s.rgba;
-   }
-   
-}
-`;
-var TWIST_FRAG = `
-precision highp float;
-uniform vec2 dim;
-uniform sampler2D tex;
-varying vec2 uv;
-uniform float time;
-uniform vec3 colors;
-
-// twist glitch temp
-// 4 values to play...
-void main (){
-   float rand = .3; //2.3
-   float timer = .3; // 11.0
-   float val2 = 10.*time;  //2.5
-   float val3 = 10.*time; //167.0
-   float trueWidth = dim.x;
-   float trueHeight = dim.y;
-   vec2 pos = uv * dim;
-   vec2 texCoord = vec2(max(3., min(float(trueWidth), pos.x + sin(pos.y / (153.25 * rand * rand) * rand + rand * val2 + timer * 3.) * val3)), max(3., min(float(trueHeight), pos.y + cos(pos.x/(251.57 * rand * rand) * rand + rand * val2 + timer * 2.4) * val3)- 3.));
-   vec4 col = texture2D(tex, texCoord / dim);
-   gl_FragColor.rgba = col.rgba;
-}`;
-var STATIC_VERT = `
-attribute vec2 p;
-varying vec2 uv;
-
-void main() {
-  gl_Position = vec4(p,.0,1.);
-  uv = .5 * (p+1.);
-}
-`;
-
-// ---- setup.js
-/*
-* original setup script from @gre
-* https://github.com/gre/behind-asteroids/blob/master/src/setup.js
-* PewPlay: the logical view (FW x FH) adapts to the shape of the screen
-* (800x600 .. 900x600 in landscape, 600x800 .. 600x900 in portrait) and the
-* canvases are rendered at device resolution.
-*/
-var c = document.getElementById('c'),
-  g = document.getElementById('g'),
-  stage = document.getElementById('stage');
-
-var STORE_PREFIX = 'glitch-hunter:';
-var storage = {
-  getItem: function (key) {
-    try { return window.localStorage.getItem(STORE_PREFIX + key); } catch (e) { return null; }
-  },
-  setItem: function (key, value) {
-    try { window.localStorage.setItem(STORE_PREFIX + key, value); } catch (e) { /* storage unavailable */ }
+    var l = Math.hypot(dx, dy);
+    if (l > 1) { dx /= l; dy /= l; }
+    return { x: dx, y: dy };
   }
-};
-
-var glprops = {preserveDrawingBuffer: true, antialias: false};
-var gl = c.getContext('webgl', glprops) || c.getContext('experimental-webgl', glprops),
-  ctx = g.getContext('2d'),
-  FW = 800,
-  FH = 600,
-  W = FW,
-  H = FH,
-  RS = 1,              // render scale (device pixels per logical pixel)
-  displayScale = 1,    // css pixels per logical pixel
-  portrait = false,
-  shakeScreen = [0, 0],
-  glitchTime = 0,
-  frame = 0,
-  dt = 1 / 60,
-  t = 0,
-  wave = 1,
-  record = 0,
-  GLITCHS = [0, 0, 0, 0, 0, 0, 0],
-  godMode = false,
-  godModeAvailable = !!storage.getItem('hunter-mode'),
-  startFromGodMode = false;
-
-if (!gl) {
-  document.getElementById('nogl').style.display = 'flex';
-  throw new Error('WebGL is not available');
-}
-
-// WebGL setup
-gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-
-var buffer = gl.createBuffer();
-gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-  -1.0, -1.0,
-  1.0, -1.0,
-  -1.0,  1.0,
-  -1.0,  1.0,
-  1.0, -1.0,
-  1.0,  1.0
-]), gl.STATIC_DRAW);
-
-var glowShader = glCreateShader(STATIC_VERT, GLOW_FRAG);
-var crtShader = glCreateShader(STATIC_VERT, CRT_FRAG);
-var badColorShader = glCreateShader(STATIC_VERT, BADCOLOR_FRAG);
-var cutShader = glCreateShader(STATIC_VERT, CUT_FRAG);
-var twistShader = glCreateShader(STATIC_VERT, TWIST_FRAG);
-var swellShader = glCreateShader(STATIC_VERT, SWELL_FRAG);
-var slitShader = glCreateShader(STATIC_VERT, SLIT_FRAG);
-var allShaders = [glowShader, crtShader, badColorShader, cutShader, twistShader, swellShader, slitShader];
-
-var fbo1 = glCreateFBO();
-var fbo2 = glCreateFBO();
-
-var textureGame = glCreateTexture();
-
-var layoutListeners = [];
-function resize() {
-  var vw = Math.max(1, window.innerWidth), vh = Math.max(1, window.innerHeight);
-  var aspect = vw / vh;
-  portrait = aspect < 1;
-  if (portrait) {
-    FW = 600;
-    FH = Math.round(Math.min(900, Math.max(800, 600 / aspect)));
-  } else {
-    FH = 600;
-    FW = Math.round(Math.min(900, Math.max(800, 600 * aspect)));
-  }
-  W = FW; H = FH;
-  displayScale = Math.min(vw / FW, vh / FH);
-  var dpr = window.devicePixelRatio || 1;
-  RS = Math.max(0.5, Math.min(displayScale * dpr, 2));
-  var pw = Math.round(FW * RS), ph = Math.round(FH * RS);
-  c.width = g.width = pw;
-  c.height = g.height = ph;
-  var cssW = FW * displayScale, cssH = FH * displayScale;
-  c.style.width = cssW + 'px';
-  c.style.height = cssH + 'px';
-  c.style.left = ((vw - cssW) / 2) + 'px';
-  c.style.top = ((vh - cssH) / 2) + 'px';
-
-  glResizeFBO(fbo1, pw, ph);
-  glResizeFBO(fbo2, pw, ph);
-  gl.viewport(0, 0, pw, ph);
-  for (var i = 0; i < allShaders.length; i++) {
-    glBindShader(allShaders[i]);
-    gl.uniform2f(glUniformLocation(allShaders[i], 'dim'), FW, FH);
-  }
-  for (var j = 0; j < layoutListeners.length; j++) layoutListeners[j]();
-}
-
-
-// ---- lib/audio.js
-/* global jsfxr */
-// PewPlay: the AudioContext is created only after the first user gesture
-// (unlockAudio), sounds are synthesized up front and decoded at unlock time.
-
-var AudioCtor = window.AudioContext || window.webkitAudioContext;
-var audioCtx = null, audioDest = null, masterGain = null, musicOut = null;
-var pendingSounds = [];
-var muted = storage.getItem('muted') === '1';
-var audioReadyListeners = [];
-
-function audio(conf) {
-  var o = [];
-  o.data = jsfxr(conf);
-  pendingSounds.push(o);
-  return o;
-}
-
-function decodeSound(o) {
-  var copy = o.data.slice(0);
-  try {
-    var result = audioCtx.decodeAudioData(copy, function (buf) { o[0] = buf; }, function () {});
-    if (result && result.catch) result.catch(function () {});
-  } catch (e) { /* ignore */ }
-}
-
-function unlockAudio() {
-  if (!AudioCtor) return;
-  if (audioCtx) {
-    if (audioCtx.state === 'suspended' && !document.hidden) audioCtx.resume().catch(function () {});
-    return;
-  }
-  audioCtx = new AudioCtor();
-  masterGain = audioCtx.createGain();
-  masterGain.gain.value = muted ? 0 : 1;
-  masterGain.connect(audioCtx.destination);
-  audioDest = audioCtx.createDynamicsCompressor();
-  var gain = audioCtx.createGain();
-  gain.gain.value = !!window.chrome ? 0.2 : 0.4;
-  audioDest.connect(gain);
-  gain.connect(masterGain);
-  musicOut = masterGain;
-  for (var i = 0; i < pendingSounds.length; i++) decodeSound(pendingSounds[i]);
-  for (var j = 0; j < audioReadyListeners.length; j++) audioReadyListeners[j]();
-}
-
-function setMuted(value) {
-  muted = value;
-  storage.setItem('muted', muted ? '1' : '0');
-  if (masterGain) masterGain.gain.value = muted ? 0 : 1;
-}
-
-function play(o) {
-  if (!audioCtx || !o[0] || audioCtx.state !== 'running') return;
-  var source = audioCtx.createBufferSource();
-  source.buffer = o[0];
-  source.connect(audioDest);
-  source.start(0);
-  setTimeout(function () {
-    source.disconnect();
-  }, o[0].duration * 1000 + 300);
-}
-
-
-// ---- colors.js
-// colors
-var colors = [
-'#FFF',//0 white
-'rgba(40,77,153,0.6)', //1 normal
-'rgba(234,34,37,0.6)',//2 corruption or  'rgba(231,197,11,0.3)';
-'rgba(180,0,50,0.3)',//3 red eye for flower of life
-'#F952FF',//4 cursor color
-'rgba(0,77,153,0.6)',//5 soft  white line to glow 
-'rgb(72,255,206)',//6 hero
-'rgba(0,0,0,0.1)',//7f screen cleaner
-'rgba(7,8,12,0.2)',// 8f corruption background
-'rgb(40,145,160)',//9f bullet color
-'#F66', //10 button start again
-'#69F', //11 (unused)
-'#32F', //12 (unused)
-'#6FF',  //13 button fire to start& controls
-'#066',  //14 stroke line buttons
-'#0FF', //15 hit enemy strokeline
-'rgba(235,118,71,0.8)', //16 enemy stroke release
-'#559',  //17 enemy stroke charging,
-'#F6F', //18 colors glow ,
-'#2F2', //19 score color,
-'#000',//20 message color1 
-'#973',//21 message color1,
-'rgba(0,0,0,0.71)',//22 darken
-'rgb(2,1,2)',//23 splash background
-'rgba(255,102,192,0.8)',//24 enemy 1
-'rgba(255,102,102,0.8)',//25 enemy 2
-//'rgba(235,118,71,0.8)',//25 enemy 2
-'rgba(252,233,128,0.8)',//26 enemy 3
-'rgba(150,127,254,0.8)',//27 enemy 4
-'rgba(179,72,108,0.8)',//28 enemy 5 guardian
-'rgba(179,88,52,0.8)',//29 enemy 6 bullet
-'rgba(128,108,26,0.8)',//30 enemy 7
-'rgba(128,155,15,0.8)',//31 enemy 8
-'rgba(128,131,51,0.8)',//32 enemy 9
-'hsla(324,50%, 60%, 0.88)',//33 enemy 10
-'hsla(360,50%, 60%, 0.88)',//34 enemy 11
-'hsla(10,50%, 60%, 0.88)',//35 enemy 12
-'hsla(20,50%, 60%, 0.88)',//36 enemy 13
-'hsla(30,50%, 60%, 0.88)',//37 enemy 14
-'rgba(7,8,12,0.2)'  //38
-];
-
-function setContextAtrribute(index,attribute, custom){
-  ctx[['strokeStyle','fillStyle','lineWidth'][attribute||0]] = custom||colors[index];
-}
-/**enemies must have colors?*/
-function setRandomColor(r,r2,g,g2,b,b2,a,a2){
-  var value =  'rgba('+~~getRandomValue(r,r2)+','+~~getRandomValue(g,g2)+','+~~getRandomValue(b,b2)+','+getRandomValue(a,a2)+')';
-  setContextAtrribute(-1,1,value);
-}
-
-// ---- effects.js
-/*
-* original script from @gre
-* https://github.com/gre/behind-asteroids/blob/master/src/effects.sh
-*/
-
-function setFrameBuffer(param1, param2, shader,time,colors){
-  glBindFBO(param1);
-  glBindShader(shader);
-  gl.uniform1i(glUniformLocation(shader, 'tex'), glBindTexture(param2, 0));
-  if(time!=undefined){
-    gl.uniform1f(glUniformLocation(shader, 'time'), time);
-  }
-  if(colors){
-    gl.uniform3fv(glUniformLocation(shader, 'colors'),colors);
-  }
-  gl.drawArrays(gl.TRIANGLES, 0, 6);  
-}
-function drawPostProcessing () {
-  glSetTexture(textureGame, g);
-
-  setFrameBuffer(fbo1,textureGame, badColorShader, (frame/60)%180, [(glitchTime+1>0||GLITCHS[0]>0)?1:0,(glitchTime+2>0||GLITCHS[1]>0)?1:0,(glitchTime>0||GLITCHS[2]>0)?1:0]);
-  setFrameBuffer(fbo2,glGetFBOTexture(fbo1), cutShader, (glitchTime>0||GLITCHS[3]>0)?15:0);
-
-  setFrameBuffer(fbo1, glGetFBOTexture(fbo2), twistShader, (glitchTime+1>0||GLITCHS[4]>0)?1:0);
-  // swell free for effects 
-  setFrameBuffer(fbo2, glGetFBOTexture(fbo1), swellShader, (GLITCHS[7]>0&&frame%3==0)?0:1);
-  setFrameBuffer(fbo1, glGetFBOTexture(fbo2),slitShader, (glitchTime>0||GLITCHS[5]>0)?9:1);
-  // glow
-  setFrameBuffer(fbo2, glGetFBOTexture(fbo1), glowShader, frame);
-  setFrameBuffer(fbo1,glGetFBOTexture(fbo2), crtShader);
-
- 
-  // Final draw (the CRT shader is still bound: it is applied again straight to the screen, as in the original)
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.viewport(0, 0, c.width, c.height);
-  gl.drawArrays(gl.TRIANGLES, 0, 6);
-  gl.flush();
-}
-
-// PewPlay: glitch countdowns tick once per fixed game step (they used to tick per rendered frame)
-function tickGlitches(){
-  glitchTime--;
-  for (var i = 0; i < GLITCHS.length; i++){GLITCHS[i]--;}
-}
-
-
-// ---- input.js
-// PewPlay: unified input (replaces clickEvents.js and keyEvents.js).
-// Mouse: aim + left button to fire, right button to warp.
-// Keyboard: WASD / arrows to move, Space or Shift to warp, Enter to start.
-// Touch: twin-stick — left half moves, right half aims and fires, WARP button.
-
-// mouse states
-// 0x, 1y, 2fire, 3warp (logical screen coordinates)
-var coords = [0, 0, 0, 0];
-
-var keyMap = 0;
-var keys = {
-  '65': 1, '37': 1,   // left  (A, arrow)
-  '87': 2, '38': 2,   // up    (W, arrow)
-  '68': 4, '39': 4,   // right (D, arrow)
-  '83': 8, '40': 8    // down  (S, arrow)
-};
-var moveX = 0, moveY = 0;
-var warpKey = false, mouseFire = false, mouseWarp = false, touchWarp = false;
-var touchMode = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
-var pressedButton = -1;
-
-var sticks = {
-  move: { id: null, ox: 0, oy: 0, x: 0, y: 0, base: document.getElementById('stickL') },
-  aim: { id: null, ox: 0, oy: 0, x: 0, y: 0, base: document.getElementById('stickR') }
-};
-var STICK_RADIUS = 56;
-var warpEl = document.getElementById('warp');
-var muteEl = document.getElementById('mute');
-
-function inGame() {
-  return !splashScreen && !gameOver && !bannerEndMessage && fade === 0;
-}
-
-function toLogical(clientX, clientY) {
-  var r = c.getBoundingClientRect();
-  return [(clientX - r.left) * FW / r.width, (clientY - r.top) * FH / r.height];
-}
-
-function buttonAt(p) {
-  for (var i = 0; i < buttons.length; i++) {
-    var b = buttons[i];
-    if (b[3] && p[0] >= b[0] && p[0] <= b[0] + b[2] && p[1] >= b[1] - 6 && p[1] <= b[1] + BH + 6) return i;
-  }
-  return -1;
-}
-
-function setTouchMode(value) {
-  if (touchMode === value) return;
-  touchMode = value;
-  refreshTouchUI();
-  refreshControlTexts();
-}
-
-function refreshTouchUI() {
-  var show = touchMode && inGame();
-  document.body.classList.toggle('touch-ui', show);
-}
-
-function positionTouchUI() {
-  var vw = window.innerWidth, vh = window.innerHeight;
-  var r = c.getBoundingClientRect();
-  var side = r.left, bottom = vh - r.bottom;
-  var cx = Math.max(76, side / 2);
-  var cy = vh - Math.max(84, bottom / 2);
-  sticks.move.hx = cx; sticks.move.hy = cy;
-  sticks.aim.hx = vw - cx; sticks.aim.hy = cy;
-  var wx, wy;
-  if (portrait) { wx = vw - cx - 118; wy = cy; } else { wx = vw - cx; wy = cy - 122; }
-  warpEl.style.left = (wx - 34) + 'px';
-  warpEl.style.top = (wy - 34) + 'px';
-  placeStick(sticks.move);
-  placeStick(sticks.aim);
-}
-
-function placeStick(s) {
-  var active = s.id !== null;
-  var bx = active ? s.ox : s.hx, by = active ? s.oy : s.hy;
-  s.base.style.transform = 'translate(' + (bx - STICK_RADIUS) + 'px,' + (by - STICK_RADIUS) + 'px)';
-  s.base.firstChild.style.transform = 'translate(' + (active ? s.x : 0) + 'px,' + (active ? s.y : 0) + 'px)';
-  s.base.classList.toggle('active', active);
-}
-
-function stickVector(s) {
-  if (s.id === null) return [0, 0, 0];
-  var len = Math.sqrt(s.x * s.x + s.y * s.y);
-  return [s.x / STICK_RADIUS, s.y / STICK_RADIUS, len / STICK_RADIUS];
-}
-
-stage.addEventListener('pointerdown', function (e) {
-  e.preventDefault();
-  unlockAudio();
-  var isTouch = e.pointerType !== 'mouse';
-  setTouchMode(isTouch);
-  var p = toLogical(e.clientX, e.clientY);
-  if (!inGame()) {
-    pressedButton = buttonAt(p);
-    if (!isTouch) {
-      coords[0] = p[0]; coords[1] = p[1];
+  function aimInput(p) {
+    var dx = 0, dy = 0;
+    if (keys.KeyJ) dx -= 1;
+    if (keys.KeyL) dx += 1;
+    if (keys.KeyI) dy -= 1;
+    if (keys.KeyK) dy += 1;
+    if (dx || dy) { var l = Math.hypot(dx, dy); return { x: dx / l, y: dy / l, firing: true }; }
+    if (sticks.aim) {
+      var sx = sticks.aim.x - sticks.aim.ox, sy = sticks.aim.y - sticks.aim.oy;
+      var len = Math.hypot(sx, sy);
+      if (len > 10) return { x: sx / len, y: sy / len, firing: true };
+      return { x: Math.cos(p.aim), y: Math.sin(p.aim), firing: false };
     }
-    return;
+    var mx = mouse.x - p.x, my = mouse.y - p.y, ml = Math.hypot(mx, my) || 1;
+    return { x: mx / ml, y: my / ml, firing: mouse.down };
   }
-  if (!isTouch) {
-    if (e.button === 2) mouseWarp = true; else mouseFire = true;
-    try { stage.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
-    return;
+
+  function tryWarp() {
+    if (!S || screen !== 'play') return;
+    var p = S.player;
+    if (p.warpCd > 0 || p.warpT > 0) return;
+    var mv = moveInput();
+    if (mv.x || mv.y) { p.warpDx = mv.x; p.warpDy = mv.y; }
+    else { p.warpDx = Math.cos(p.aim); p.warpDy = Math.sin(p.aim); }
+    p.warpT = 0.22; p.warpCd = 2.2;
+    p.invuln = Math.max(p.invuln, 0.45);
+    sfx.warp();
+    burst(p.x, p.y, 14, '#ffd166', 200);
   }
-  var s = e.clientX < window.innerWidth / 2 ? sticks.move : sticks.aim;
-  if (s.id !== null) return;
-  s.id = e.pointerId;
-  s.ox = e.clientX; s.oy = e.clientY; s.x = 0; s.y = 0;
-  try { stage.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
-  placeStick(s);
-});
 
-stage.addEventListener('pointermove', function (e) {
-  if (e.pointerType === 'mouse') {
-    if (touchMode && (e.movementX || e.movementY)) setTouchMode(false);
-    if (inGame()) {
-      // chorded buttons (e.g. right click while firing) only report through pointermove
-      mouseFire = !!(e.buttons & 1);
-      mouseWarp = !!(e.buttons & 2);
-    }
-    if (GLITCHS[6] > 0 && inGame()) return;
-    var p = toLogical(e.clientX, e.clientY);
-    coords[0] = p[0]; coords[1] = p[1];
-    return;
-  }
-  var s = e.pointerId === sticks.move.id ? sticks.move : e.pointerId === sticks.aim.id ? sticks.aim : null;
-  if (!s) return;
-  var dx = e.clientX - s.ox, dy = e.clientY - s.oy;
-  var len = Math.sqrt(dx * dx + dy * dy);
-  if (len > STICK_RADIUS) {
-    // drag the base along so the stick never gets "stuck" at the edge
-    var extra = len - STICK_RADIUS;
-    s.ox += dx / len * extra; s.oy += dy / len * extra;
-    dx = e.clientX - s.ox; dy = e.clientY - s.oy;
-  }
-  s.x = dx; s.y = dy;
-  placeStick(s);
-});
+  function step(dt) {
+    var m = MODES[mode], p = S.player, def = WAVES[S.wave - 1];
+    S.time += dt;
+    var timeScale = p.warpT > 0 ? 0.3 : 1;
+    var wdt = dt * timeScale;                       // world time (slows while warping)
+    var speedMul = m.speed * Math.pow(1.12, S.loop);
 
-function endPointer(e) {
-  if (pressedButton >= 0 && !inGame()) {
-    var idx = buttonAt(toLogical(e.clientX, e.clientY));
-    var b = buttons[pressedButton];
-    pressedButton = -1;
-    if (idx >= 0 && buttons[idx] === b && b[3]) b[8]();
-    return;
-  }
-  pressedButton = -1;
-  if (e.pointerType === 'mouse') {
-    mouseFire = false; mouseWarp = false;
-    return;
-  }
-  [sticks.move, sticks.aim].forEach(function (s) {
-    if (s.id === e.pointerId) { s.id = null; placeStick(s); }
-  });
-}
-stage.addEventListener('pointerup', endPointer);
-stage.addEventListener('pointercancel', endPointer);
-stage.addEventListener('contextmenu', function (e) { e.preventDefault(); });
-document.oncontextmenu = function (e) { e.preventDefault(); };
-
-function releaseAll() {
-  keyMap = 0; warpKey = false; mouseFire = false; mouseWarp = false; touchWarp = false;
-  sticks.move.id = null; sticks.aim.id = null;
-  placeStick(sticks.move); placeStick(sticks.aim);
-  warpEl.classList.remove('active');
-}
-window.addEventListener('blur', releaseAll);
-
-warpEl.addEventListener('pointerdown', function (e) {
-  e.preventDefault(); e.stopPropagation();
-  unlockAudio();
-  touchWarp = true;
-  warpEl.classList.add('active');
-});
-function warpUp(e) { e.stopPropagation(); touchWarp = false; warpEl.classList.remove('active'); }
-warpEl.addEventListener('pointerup', warpUp);
-warpEl.addEventListener('pointercancel', warpUp);
-warpEl.addEventListener('pointerleave', warpUp);
-
-function refreshMuteButton() {
-  muteEl.classList.toggle('muted', muted);
-  muteEl.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
-  muteEl.title = muted ? 'Unmute (M)' : 'Mute (M)';
-}
-muteEl.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
-muteEl.addEventListener('click', function (e) {
-  e.preventDefault();
-  unlockAudio();
-  setMuted(!muted);
-  refreshMuteButton();
-  muteEl.blur();
-});
-refreshMuteButton();
-
-document.addEventListener('keydown', function (e) {
-  var key = e.keyCode || e.which;
-  unlockAudio();
-  if (keys[key]) {
-    keyMap |= keys[key];
-    e.preventDefault();
-    return;
-  }
-  if (key === 32 || key === 16 || key === 13) {  // space, shift, enter
-    e.preventDefault();
-    if (!inGame()) {
-      if (!e.repeat && key !== 16) pressDefaultButton();
-    } else if (key !== 13) {
-      warpKey = true;
-    }
-    return;
-  }
-  if (key === 77 && !e.repeat) {  // M
-    setMuted(!muted);
-    refreshMuteButton();
-  }
-  if (key === 27 && controlHelp) toggleControls();
-});
-
-document.addEventListener('keyup', function (e) {
-  var key = e.keyCode || e.which;
-  if (keys[key]) {
-    keyMap &= ~keys[key];
-    e.preventDefault();
-  }
-  if (key === 32 || key === 16) warpKey = false;
-});
-
-function pressDefaultButton() {
-  if (fade > 0 || bannerEndMessage) return;
-  if (splashScreen) {
-    if (controlHelp) toggleControls(); else startGame();
-  } else if (gameOver) {
-    startGame();
-  }
-}
-
-// called once per game step, before the update
-function applyInput() {
-  var kx = ((keyMap & 4) ? 1 : 0) - ((keyMap & 1) ? 1 : 0);
-  var ky = ((keyMap & 8) ? 1 : 0) - ((keyMap & 2) ? 1 : 0);
-  var mv = stickVector(sticks.move);
-  var sx = 0, sy = 0;
-  if (mv[2] > 0.18) {
-    // map the circle to a square so diagonals are as fast as with the keyboard
-    sx = Math.max(-1, Math.min(1, mv[0] * 1.35));
-    sy = Math.max(-1, Math.min(1, mv[1] * 1.35));
-  }
-  moveX = Math.max(-1, Math.min(1, kx + sx));
-  moveY = Math.max(-1, Math.min(1, ky + sy));
-
-  var aim = stickVector(sticks.aim);
-  var touchFire = false;
-  if (sticks.aim.id !== null && aim[2] > 0.3) {
-    touchFire = true;
-    if (!(GLITCHS[6] > 0)) {
-      coords[0] = hero[0] + viewPort[0] + aim[0] / aim[2] * 110;
-      coords[1] = hero[1] + viewPort[1] + aim[1] / aim[2] * 110;
-    }
-  }
-  aimingByTouch = touchFire;
-  coords[2] = (mouseFire || touchFire) ? 1 : 0;
-  coords[3] = (mouseWarp || warpKey || touchWarp) ? 1 : 0;
-}
-var aimingByTouch = false;
-
-
-// ---- music.js
-// PewPlay: the sequences are created when the audio is unlocked (first user gesture);
-// until then they are silent placeholders with the same interface.
-function SilentSequence() { this.tempo = 138; }
-SilentSequence.prototype.play = function () { return this; };
-SilentSequence.prototype.stop = function () { return this; };
-
-var tempo = 138,
-  // initialize some vars
-  sequence1,
-  sequence2,
-  sequence3,
-  sequence4,
-  // create an array of "note strings" that can be passed to a sequence 
-  bb1='Bb1 s',
-  d2 = 'D2 s',
-  ab1 ='Ab1 s',
-  g2be = 'G2b e',
-  g2e = 'G2 e',
-  c2e = 'C2 e',
-
-  lead = [
-    bb1,
-    d2,
-    bb1,
-    d2,
-    bb1,
-    d2,
-    bb1,
-    d2,
-    bb1,
-    d2,
-    bb1,
-    d2,
-    bb1,
-    d2,
-    bb1,
-    d2,
-    ab1,
-    d2,
-    ab1,
-    d2,
-    ab1,
-    d2,
-    ab1,
-    d2,
-    ab1,
-    d2,
-    ab1,
-    d2,
-    ab1,
-    d2,
-    ab1,
-    d2,
-  ],
-  harmony = [
-    g2e,
-    g2be,
-    g2e,
-    g2be,
-    g2e,
-    g2be,
-    g2e,
-    g2be,
-    c2e,
-    g2be,
-    c2e,
-    g2be,
-    c2e,
-    g2be,
-    c2e,
-    g2be
-  ],
-  bass2 = [
-    '- w',
-    'D1 s',
-    '- s',
-    'D1 e',
-    '- q',
-    '- m',
-    '- w'
-  ],
-  basebass = [
-    'C1 e',
-    '- e',
-    'A1 e',
-    '- e'
-  ],
-  bass = basebass;
-
-sequence1 = new SilentSequence();
-sequence2 = new SilentSequence();
-sequence3 = new SilentSequence();
-sequence4 = new SilentSequence();
-
-audioReadyListeners.push(function () {
-  var ac = audioCtx;
-  // create the sequences (lead, harmony, bass, bass 2)
-  sequence1 = new Sequence( ac, tempo, lead );
-  sequence2 = new Sequence( ac, tempo, harmony );
-  sequence3 = new Sequence( ac, tempo, bass );
-  sequence4 = new Sequence( ac, tempo, bass2 );
-
-  // set staccato and smoothing values for maximum coolness
-  sequence1.staccato = 0.81;
-  sequence2.staccato = 0.55;
-  sequence3.staccato = 0.05;
-  sequence3.smoothing = 0.35;
-  sequence4.staccato = 0.05;
-
-  // adjust the levels so the bass and harmony aren't too loud
-  sequence1.gain.gain.value = 0.12;
-  sequence2.gain.gain.value = 0.09;
-  sequence3.gain.gain.value = 0.11;
-  sequence4.gain.gain.value = 0.1;
-});
-
-
-// ---- sounds.js
-// the frequency is the sixth value index 5
-
-function mutates(sound,mutations){
-  var sounds = [];
-  for (var i = 0; i < mutations; i++) {
-    var newSound = sound.slice();
-    newSound[5] = (i-mutations/2)*0.05 + sound[5];
-    sounds.push(audio(newSound))
-  }
-  return sounds;
-}
-
-var gameStarts = audio([3,0.2421,0.1876,0.1891,0.2844,0.5008,,-0.0619,0.2484,,0.0432,-0.7113,0.3743,0.007,0.0008,0.0474,-0.0023,0.705,0.7098,0.0034,0.011,0.0259,0.0005,0.42]);
-var baseFireSound = [0,,0.12,0.14,0.3,0.8,,-0.3399,0.04,,,-0.04,,0.51,-0.02,,-0.74,,0.21,0.24,,,0.02,0.41];
-var fireSounds = mutates(baseFireSound, 6);
-var totemAppears = audio([1,,0.38,,0.03,0.03,,0.8799,0.96,0.9411,0.9785,-0.9219,0.82,0.7513,0.6049,0.8,-0.6041,-0.8402,0.28,0.7,0.78,0.1423,-0.7585,0.5]);
-var enemyDie = audio([3,0.0597,0.11,0.2,0.2513,0.5277,,0.5841,-0.0248,-0.076,0.5312,-0.2978,0.7065,-0.9091,0.4202,0.966,0.7036,0.4575,1,-0.9064,0.6618,0.0266,-0.0655,0.42]);
-var heroSpeedUp = audio([2,,0.09,0.06,0.45,0.27,0.02,-0.28,0.82,0.41,0.58,-0.88,0.07,0.448,-0.355,1,0.54,-0.073,1,,,,,0.42]);
-var totemDestroyed = audio([3,0.002,0.6302,0.499,0.0804,0.5224,,-0.0324,0.0004,0.5448,,-0.7762,-0.1765,0.6762,-0.4386,0.7747,-0.0347,-0.2051,0.931,-0.0732,0.4693,0.1444,,0.42]);
-var heroDie = audio([1,0.145,0.2094,0.4645,0.4954,0.7134,,-0.1659,-0.8866,0.9733,,-0.572,-0.7927,-0.1186,0.4699,0.6044,0.4604,0.1762,0.9998,0.0236,0.1554,,0.659,0.42]);
-var glitchStop = audio([1,0.0076,0.66,,,0.09,,0.96,0.32,0.1,0.97,-1,,0.0615,-0.1587,1,,-0.02,0.83,0.12,0.23,0.0231,-0.02,0.96]);
-var baseEnemyHit = [3,0.0691,0.183,0.0949,0.5678,0.46,,-0.0001,,,,-0.542,-0.2106,-0.2402,-0.1594,,-0.3133,-0.0707,0.1592,-0.4479,0.5788,0.0169,-0.919,0.42];
-var hitSounds = mutates(baseEnemyHit,8)
-var openingGlitch = audio([3,0.0258,0.16,0.0251,0.16,0.05,,-0.86,-0.4088,0.0956,0.256,-0.62,,-0.0006,-0.0352,,-0.0882,-0.0443,0.9219,-0.0531,0.8727,0.031,0.0002,0.6]);
-var bossSummon = audio([0,0.95,0.34,0.03,0.05,0.51,,0.96,0.84,0.05,0.51,-0.84,0.99,0.82,,1,,-0.88,0.87,1,0.5,0.21,0.94,0.65]);
-
-// ---- gameState.js
-var mapSize,tileset,gameOver,mapPixels,map,slowMotion,viewPort,enemies,hero,heroShape,bullets,particles,message,particleZ,score,glitchStoped,triggers,bigKiller,times,newRecord;
-function init(){
-  spatialhashing = {},
-  mapSize = 21,
-  tileset = 40,
-  gameOver = false,
-  frame=0,
-  mapPixels = mapSize*tileset,
-  map = [],
-  slowMotion = 0.3,
-  viewPort = [(FW-mapPixels)/2, (FH-mapPixels)/2], // [x, y] camera offset, see updateCamera()
-  // [0x, 1y, 2size, 3angle, 4speed, 5crossFireAngle, 6countDown, 7bulletRatio, 8dashCountDown, 9dashcolddown]
-  enemies = [],
-  hero = [tileset*10.5, tileset*10.5, 16, 0, 150, 0, 0, 12,0,0],
-  heroShape = [[0,1,0,-1],[-1,1,0.5,1]],
-  //0x, 1y, 2size, 3angle
-  bullets = [],
-  // enemy description 
-  // 0x, 1y, 2size, 4angleIncrement, 3angle, 5angleMomentum, 6xpath, 7ypath, 8hit
-  // 0x, 1y, 2size, 3angle, 4index, 5type, 6hits, 7path, 8path, 9customdata
-  // totem description
-  // totem spawns enemies 
-  // 0x, 1y, 2size, 3angle, 4xpath, 5ypath, 6hitpoints, 7nextInvocation 
-  particles = [],
-  message = '',
-  particleZ = Math.PI/2,
-  score = 0,
-  glitchTime = 0,
-  wave = 1,
-  summons = [],
-  totemDieShakes = 0,
-  alIndex = 0,
-  endBannerCounter = 0,
-  bannerEndMessage = false,
-  bannerCounter = 0,
-  //012=rgb, 3, 4, 5, 6stop, 7 nada,
-  GLITCHS=[0,0,0,0,0,0,0,0],
-  glitchStoped = false,
-  triggers = {
-    //1st wave 
-    500:[1,sequence4],
-    2500:[0,10,5,10],
-    //2st wave
-    8999:[5,'what are you doing?'],
-    10500:[1,sequence3],
-    10800:[8,2],
-    11000:[0,5,5,10],
-    18000:[0,15,15,10],
-    18001:[5,''],
-    25000:[0,15,5,10],
-    31000:[0,5,15,10],
-    37000:[0,10,11,11],
-    37500:[1,sequence1],
-    46000:[5,'are you trying to stop us?'],
-    // some broken in the matrix 
-    48500:[2, 10,0,0,0,10,10,10],
-    49000:[2, 10,10,10,15,10,20,10],
-    49001:[4, sequence3, 1],
-    49002:[4, sequence1, 1],
-    49003:[4, sequence4, 1],
-    49500:[8,3],
-    50004:[2, 60,60,68,55,50,45,60],
-    51000:[4, sequence3, 138],
-    51001:[4, sequence1, 138],
-    51002:[4, sequence4, 138],
-    51003:[5,'we are perfection'],
-    //3st wave
-    52000:[0,4,10,11],
-    53000:[0,14,10,10],
-    55550:[5,''],
-    61000:[0,10,16,11],
-    61003:[5,'we are creation'],
-    66550:[5,''],
-    67000:[0,16,10,11],
-    68000:[0,6,10,10],
-    72000:[0,10,4,11],
-    // some cool effect for the summon in the middle
-    80501:[2, 1000,0,0,0,0,0,10],
-    83000:[0,10,9,12],
-    83500:[1,sequence2],
-    95050:[5,'you must stop this'],
-    99950:[5,'it\'s inevitable!'],
-    99980:[8,4],
-   100000:[0,10, 1,12],
-   103050:[5,''],
-   106000:[0,1, 10,12],
-   111000:[0,19, 10,12],
-   116000:[0,10, 19,12],
-    // some cool effect
-   140000:[8,5],
-   140001:[5,'can\'t you understand?'],
-    //5st wave
-   141600:[0,10,12,10],
-   141601:[0,12,13,10],
-   141602:[0,12,15,10],
-   141603:[0,10,16,10],
-   141604:[0,8,15,10],
-   141605:[0,8,13,10],
-   145050:[5,''],
-   156800:[6,'stop'],
-   156900:[6,'now'],
-   157000:[0,10,14,13],//3 
-   180000:[6,'you'],
-   180100:[6,'are'],
-   180200:[6,'the'],
-   180300:[6,'glitch'],
-   181000:[8,6],
-   //6th wave 
-   182000:[7,sequence1],
-   182050:[7,sequence2],
-   182100:[7,sequence3],
-   182150:[7,sequence4],
-   185100:[2,300,0,300,0,0,0,0],
-   // mega special summon
-   187000:[0,10,10,14],
-   189000:[1,sequence1],
-   189001:[1,sequence2],
-   189002:[1,sequence3],
-   189003:[1,sequence4],
-   //god mode 
-   300100:[1,sequence4],
-   305000:[0,10,5,10],
-   308000:[1,sequence3],
-   310000:[0,10,6,11],
-   311000:[1,sequence4],
-   315000:[0,14,6,10],
-   317000:[0,14,14,10],
-   319000:[0,6,14,10],
-   320000:[0,6,6,10],
-   335000:[0,11,11,12],
-   336000:[0,9,11,12],
-   337000:[0,11,9,12],
-   338000:[0,9,9,12],
-   350000:[0,19,19,11],
-   352000:[0,1,19,11],
-   354000:[0,1,1,11],
-   355000:[0,19,1,11],
-   365000:[0,10,8,10],
-   366000:[0,11,9,10],
-   367000:[0,12,10,10],
-   368000:[0,11,11,10],
-   369000:[0,10,12,10],
-   370000:[0,9,11,10],
-   371000:[0,8,10,10],
-   372000:[0,9,9,10],
-   395000:[0,1,1,12],
-   395001:[0,1,19,12],
-   395002:[0,19,19,12],
-   395003:[0,20,1,12],
-   395004:[0,10,10,12],
-   425000:[0,0,10,13],
-   425001:[0,20,10,13],
-   570001:[0,10,10,13]
-  },
-  bigKiller = undefined;  // reference for enemy followers
-
-  for(var i=0;i<mapSize;i++){
-    map.push([]);
-    for(var j=0;j<mapSize;j++){
-      map[i].push([]);
-    }
-  }
-  for(var i=0;i<mapSize-1;i++){
-    if(i==10) continue;
-    triggers[450000+i*6000]=[0,i,i,10];
-    triggers[453000+i*6000]=[0,mapSize-i-1,i,10];
-  }
-  times=Object.keys(triggers).map(function(element){return parseInt(element)});
-  //map[5][5]=1; 
-
-  // enemy type movement, 
-  /*types
-  0-5 enemies that moves
-  enemy[9][angleIncrement, angleMomentun]
-  >5 totems 
-  */
-  sequence1.stop();
-  sequence2.stop();
-  sequence3.stop();
-  sequence4.stop();
-  record = parseFloat(storage.getItem('record')||0);
-  for (var i = 0; buttons&&i < buttons.length; i++) {
-    buttons[i][3] = false;
-  }
-  newRecord = false;
-  randomGlitch();
-  loadGod();
-}
-
-function loadGod(){
-  if(godMode){
-    heroShape=[[0,-0.5,-0.25,-1,-0.5,-0.4,-0.5,-0.25,0,0.25,0.5,0.4,0.5,1,0.25,0.5,],[-0.25,0,-1,0.25,0.75,0.5,0.25,0.2,0.8,0.2,0.25,0.5,0.75,0.25,-1,0]];
-    hero[4]=160;
-    hero[2]=20;
-    hero[7]=22;
-  }
-  if(startFromGodMode){
-    score = 300000;
-    wave = 7;
-    for (var i = times.length-1; i>=0; i--) {
-      if(times[i]<300000){
-        times.splice(i,1);
-      }
-    }
-  }
-}
-
-
-// ---- splash.js
-var splashScreen = true;
-var animationLine = 0;
-var distanceLine = 30;
-var controlHelp = false;
-var fade = 0;
-function drawDiagonal(x, y, width, vertical, offset){
-  ctx.moveTo(x,y);
-  ctx.lineTo(x+(vertical?offset:width),y+(vertical?width:offset));
-}
-function drawLine(x,y,width, vertical){
-  drawDiagonal(x,y,width,vertical,0);
-}
-function crossLine(x,y,width){
-  drawLine(x,y,width,true);
-  drawLine(y,x,width);
-}
-
-
-function drawSplash(){
-  ctx.save();
-  ctx.beginPath();
-  setContextAtrribute(23,1);
-  ctx.fillRect(0,0,FW, FH);
-
-  setContextAtrribute(0);
-  //
-  var halfHeight = FH/2;
-  var horizon = distanceLine*2;
-  ctx.beginPath();
-  for (var i = 0; i < halfHeight/distanceLine; i++){
-    var dis = easeInQuad(i*distanceLine+animationLine, halfHeight+horizon, halfHeight, halfHeight);
-    setContextAtrribute(1);
-    drawLine(0,dis+0.5,FW);
-  }
-  ctx.stroke(); 
-  ctx.beginPath();
-  for (var i = 0; i < halfHeight/distanceLine; i++){
-    var dis = easeInQuad(i*distanceLine+animationLine, halfHeight+horizon, halfHeight, halfHeight);
-    setContextAtrribute(2);
-    drawLine(0,FH-dis-0.5,FW);
-  }
-  ctx.stroke(); 
-  var limit = halfHeight-horizon;
-  setContextAtrribute(2);
-  ctx.beginPath();
-  drawLine(0,limit,FW)
-  drawLine(FW/2,limit,-limit, true);
-  ctx.stroke(); 
-
-  setContextAtrribute(1);
-  ctx.beginPath();
-  drawLine(0,FH-limit,FW)
-  drawLine(FW/2,FH-limit, limit, true);
-  ctx.stroke(); 
-  ctx.beginPath();
-  for (var i = 1; i < FW/(distanceLine*2); i++) {
-    var offset = i*i*5+25;
-    setContextAtrribute(2);
-    drawDiagonal(i*distanceLine+FW/2,limit,-limit,true,offset);
-    drawDiagonal(-i*distanceLine+FW/2,limit,-limit,true,-offset);
-  }
-  ctx.stroke(); 
-  ctx.beginPath();
-  for (var i = 1; i < FW/(distanceLine*2); i++) {
-    var offset = i*i*5+25;
-    setContextAtrribute(1);
-    drawDiagonal(i*distanceLine+FW/2,FH-limit,limit,true,offset);
-    drawDiagonal(-i*distanceLine+FW/2,FH-limit,limit,true,-offset);
-  }
-  ctx.stroke(); 
-
-  var cx = FW/2, cy = FH/2;
-  if(controlHelp){
-    displayWord('controls', cx, cy-200,12, [0,16]);
-    var lines = touchMode ?
-      ['move        left thumb', 'aim/fire   right thumb', 'warp time  warp button'] :
-      ['move   wasd or arrows', 'aim             mouse', 'fire       left click', 'warp time right click'];
-    for (var li = 0; li < lines.length; li++) {
-      displayWord(lines[li], cx, cy-130+li*42, 12, [0,0]);
-    }
-    if (!touchMode) displayWord('space or shift also warps', cx, cy+40, 9, [0,17]);
-  }else{
-    displayWord('winners don\'t use drugs', cx+1, portrait ? 60 : 50,9, [0,0]);
-    // logo: same neon 14-segment style as the original, new name
-    var zoom = 1+fade;
-    if (portrait) {
-      displayWord('glitch', cx, cy-190-fade*50, 38*zoom, [0,9,0,9]);
-      displayWord('hunter', cx, cy-80+fade*50, 38*zoom, [0,9,0,9]);
+    /* player */
+    p.invuln = Math.max(0, p.invuln - dt);
+    p.warpCd = Math.max(0, p.warpCd - dt);
+    p.rapid = Math.max(0, p.rapid - dt);
+    p.slow = S.pylons.some(function (py) { return dist2(p.x, p.y, py.x, py.y) < py.corrupt * py.corrupt; });
+    var aim = aimInput(p);
+    p.aim = Math.atan2(aim.y, aim.x);
+    if (p.warpT > 0) {
+      p.warpT -= dt;
+      p.x += p.warpDx * 800 * dt; p.y += p.warpDy * 800 * dt;
+      if (!reduced) S.parts.push({ x: p.x, y: p.y, vx: 0, vy: 0, t: 0, life: 0.3, color: '#ffd166', r: 9 });
     } else {
-      displayWord('glitch hunter', cx, splashLogoY-fade*50,28*zoom, [0,9,0,9]);
+      var mv = moveInput(), sp = 272 * (p.slow ? 0.55 : 1);
+      p.x += mv.x * sp * dt; p.y += mv.y * sp * dt;
     }
-  }
+    p.x = clamp(p.x, p.r + 4, W - p.r - 4);
+    p.y = clamp(p.y, p.r + 4, H - p.r - 4);
 
-  displayWord('made by agar3s', cx+1, FH-(portrait?112:92),9, [0,10]);
-  displayWord('art direction lorena marquez', cx+1, FH-(portrait?80:60),portrait?7:8, [0,17]);
+    /* firing */
+    p.fireCd -= dt;
+    if (aim.firing && p.warpT <= 0 && p.fireCd <= 0) {
+      p.fireCd = p.rapid > 0 ? 1 / 12 : 1 / 7;
+      var spread = (Math.random() - 0.5) * 0.045;
+      var a = p.aim + spread;
+      S.bullets.push({ x: p.x + Math.cos(p.aim) * 20, y: p.y + Math.sin(p.aim) * 20, vx: Math.cos(a) * 660, vy: Math.sin(a) * 660, t: 0 });
+      sfx.shoot();
+    }
 
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-}
-
-function updateSplash(){
-  animationLine++;
-  if(animationLine>distanceLine){
-    animationLine=0;
-  }
-}
-
-function startGame(){
-  if(fade>0) return;
-  fade=0.01;
-}
-
-function startGodMode(){
-  startFromGodMode = true;
-  godMode = true;
-  startGame();
-}
-init();
-
-
-// ---- banner.js
-var bannerScreen = false;
-var bannerMessage='';
-function launchBanner(message,length){
-  GLITCHS[6]=30;
-  bannerCounter=length||30;
-  glitchTime = 10;
-  bannerMessage = message;
-}
-
-function drawBanner(){
-  var widthSequence = [20,20,20,20,20,20,20,20,20,20,20,20];
-  ctx.save();
-  ctx.beginPath();
-  setContextAtrribute(2,1);
-  ctx.fillRect(0,0,FW, FH);
-  var size = fitWordSize(bannerMessage, bannerMessage.length<5?120:70, FW-60);
-  displayWord(bannerMessage, FW/2+30,FH/2-size,size,widthSequence);
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
-}
-
-var endMessages = [
-'',
-'now i see',
-'i am creation',
-'you are destruction',
-'we are going to be',
-'in this battle',
-'forever'];
-
-
-function updateEnds(){
-  switch(endBannerCounter){
-    case 90:
-      launchBanner('what',30);
-    break;
-    case 120:
-      launchBanner('have',30);
-    break;
-    case 150:
-      launchBanner('you',30);
-    break;
-    case 180:
-      launchBanner('done?',120);
-    break;
-    case 185:
-      GLITCHS=[100,100,100,0,0,0,0];
-    break
-    case 215:
-      GLITCHS=[100,100,100,100,100,100,100];
-      sequence1.stop();
-      sequence2.stop();
-      sequence2.tempo=1;
-      sequence2.play();
-      sequence3.stop();
-      sequence3.tempo=1;
-      sequence3.play();
-      sequence4.stop();
-    break;
-    case 320:
-      sequence2.stop();
-      sequence3.stop();
-      sequence2.tempo=138;
-      sequence3.tempo=138;
-      bannerMessage='';
-    break;
-    case 434:
-      totemDieShakes=0;
-    break;
-  }
-  if(endBannerCounter>435&&endBannerCounter<1694){
-    bannerMessage=endMessages[~~((endBannerCounter-435)/180)];
-  }
-  if(endBannerCounter>1694){
-    bannerEndMessage= false;
-    score=300000;
-    wave=7;
-    enemies = [];
-    bullets=[];
-    godMode = true;
-    storage.setItem('hunter-mode', '1');
-    godModeAvailable = true;
-    loadGod();
-  }
-  endBannerCounter++;
-}
-function drawBannerEnds(){
-  if(endBannerCounter<300)return;
-  var widthSequence = [0,0,0,0];
-  ctx.save();
-  ctx.beginPath();
-  if(endBannerCounter<436){
-    setContextAtrribute(-1,1,'rgba(0,0,0,'+(1-(436-endBannerCounter)/120)+')');
-    ctx.fillRect(0,0,FW,FH);
-    
-  }else{
-    setContextAtrribute(23,1);
-    ctx.fillRect(0,0,FW,FH);
-    displayWord(bannerMessage,FW/2,FH/2-50,fitWordSize(bannerMessage,16,FW-40),widthSequence);
-  }
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
-}
-
-
-// ---- controllers.js
-function checkRecord(){
-  newRecord = score>record;
-  if(!newRecord) return;
-  record = score;
-  storage.setItem('record', score.toFixed(0));
-}
-
-function getRandomValue(value, offset){
-  return Math.random()*(value||1) + (offset||0);
-}
-function randomSign(){
-  return getRandomValue()>0.5?1:-1;
-}
-function randomGlitch(){
-  var tempDuration = getRandomValue(10,5);
-  GLITCHS=[tempDuration,tempDuration,tempDuration,getRandomValue(10,5),getRandomValue(10,5),getRandomValue(10,5),0];
-}
-
-function toggleControls(){
-  play(heroSpeedUp);
-  controlHelp = !controlHelp;
-  buttons[1][3] = !controlHelp;
-  buttons[3][3] = !controlHelp&&godModeAvailable;
-  buttons[2][5] = controlHelp?'go back':'controls';
-  layoutButtons();
-}
-
-
-// ---- buttons.js
-// x, y, width, visible, color, message, clicked, hover, action
-// (PewPlay: share buttons removed, positions computed by layoutButtons() for any screen shape)
-var BH = 42; // button height in logical pixels (taller on small screens so it stays >= 44 css px)
-var splashLogoY = 240; // y of the logo on the title screen
-var buttons = [[0, 0, 300, false, 10, 'start again', false, false, startGame],
-               [0, 0, 320, true, 13, 'click to start', false, false, startGame],
-               [0, 0, 280, true, 13, 'controls', false, false, toggleControls],
-               [0, 0, 280, godModeAvailable, 16, 'evil mode', false, false, startGodMode]];
-
-function layoutButtons(){
-  BH = Math.max(42, Math.ceil(46 / displayScale));
-  var gap = BH + 20;
-  var cx = FW / 2;
-  var compact = !portrait && BH > 50; // short landscape screens (phones): big buttons, tighter layout
-  var base = portrait ? FH / 2 + 110 : compact ? FH / 2 - 10 : FH / 2 + 80;
-  splashLogoY = compact ? FH / 2 - 110 : FH / 2 - 60;
-  buttons[0][1] = FH / 2 + 20;
-  buttons[1][1] = base;
-  buttons[2][1] = base + gap;
-  buttons[3][1] = portrait ? FH / 2 - 300 : FH / 2 - 185;
-  var size = BH > 54 ? 16 : 12;
-  for (var i = 0; i < buttons.length; i++) {
-    buttons[i][2] = Math.max(i == 1 ? 320 : 280, buttons[i][5].length * (size + 10) + 40);
-    buttons[i][0] = cx - buttons[i][2] / 2;
-  }
-  if (compact && buttons[3][3]) {
-    // no room above the logo: "controls" and "evil mode" share the second row
-    buttons[3][1] = buttons[2][1];
-    buttons[2][0] = cx - 10 - buttons[2][2];
-    buttons[3][0] = cx + 10;
-  }
-}
-layoutListeners.push(layoutButtons);
-
-function refreshControlTexts(){
-  buttons[1][5] = touchMode ? 'tap to start' : 'click to start';
-  layoutButtons();
-}
-
-function drawButtons(){
-  // absolute position
-  var size = BH > 54 ? 16 : 12;
-  for (var i = 0; i < buttons.length; i++) {
-    var button = buttons[i];
-    if(!button[3]) continue;
-    var colorIndex = button[7]?14:button[4];
-    setContextAtrribute(colorIndex);
-    setContextAtrribute(-1,2,2);
-    ctx.strokeRect(button[0], button[1],button[2],BH);
-    displayWord(button[5], button[0]+button[2]/2, button[1]+(BH-2*size)/2,size, [0,colorIndex]);
-  }
-}
-
-// hover highlight for the mouse (clicks and taps are handled in input.js)
-function updateButtons(){
-  for (var i = 0; i < buttons.length; i++) {
-    var button = buttons[i];
-    button[7] = !touchMode && button[3] && coords[0]>=button[0] && coords[0]<=button[0]+button[2] && coords[1]>=button[1] && coords[1]<=button[1]+BH;
-  }
-}
-
-
-// ---- handleTrigger.js
-// x, y, timeleft, baseTime, summonElement, baseanimation...
-var summons = [];
-
-function updateSummons(){
-  for (var i = 0; i < summons.length; i++) {
-    var summon = summons[i];
-    summon[2]-=dt;
-    if(summon[2]<0){
-      enemies.push(createEnemy(summon[4]));
-      if(summon[4][2]>9){
-        glitchTime = 10;
-        play(totemAppears);
+    /* pylons summon + corruption grows */
+    S.pylons.forEach(function (py) {
+      py.flash = Math.max(0, py.flash - wdt * 6);
+      py.pulse += wdt * 3;
+      py.corrupt = Math.min(py.corruptMax, py.corrupt + wdt * 2.2);
+      py.spawnT -= wdt;
+      if (py.spawnT <= 0 && S.waveState === 'fight') {
+        py.spawnT = (py.grand ? 1.8 : 3.05 - S.wave * 0.15) * m.spawn / Math.pow(1.1, S.loop);
+        var a = Math.random() * 6.283;
+        spawnEnemy(pickKind(def), clamp(py.x + Math.cos(a) * (py.r + 16), 24, W - 24), clamp(py.y + Math.sin(a) * (py.r + 16), 24, H - 24));
       }
-      if(summon[4][2]==3){
-        bigKiller = enemies[enemies.length-1];
+    });
+    /* ambient trickle so the arena never feels empty */
+    if (S.waveState === 'fight' && S.pylons.length) {
+      S.trickleT -= wdt;
+      if (S.trickleT <= 0) { S.trickleT = def.trickle * m.spawn; spawnFromEdge(pickKind(def)); }
+    }
+
+    /* enemies */
+    for (var i = S.enemies.length - 1; i >= 0; i--) {
+      var e = S.enemies[i], k = KIND[e.kind];
+      e.flash = Math.max(0, e.flash - wdt * 6);
+      e.spin += wdt * 2;
+      var dx = p.x - e.x, dy = p.y - e.y, dl = Math.hypot(dx, dy) || 1;
+      dx /= dl; dy /= dl;
+      if (e.kind === 'shard') {
+        var wob = Math.sin(S.time * 5 + e.phase) * 0.35;
+        e.vx = (dx - dy * wob) * k.speed * speedMul;
+        e.vy = (dy + dx * wob) * k.speed * speedMul;
+      } else if (e.kind === 'cube') {
+        e.vx = dx * k.speed * speedMul; e.vy = dy * k.speed * speedMul;
+      } else if (e.kind === 'ring') {
+        var want = 148, radial = clamp((dl - want) / 90, -1, 1);
+        e.vx = (dx * radial - dy * 0.95) * k.speed * speedMul;
+        e.vy = (dy * radial + dx * 0.95) * k.speed * speedMul;
+      } else if (e.kind === 'tri') {
+        e.stateT -= wdt;
+        if (e.state === 'stalk') {
+          e.vx = dx * k.speed * speedMul; e.vy = dy * k.speed * speedMul;
+          if (dl < 300 && e.stateT <= 0) { e.state = 'aim'; e.stateT = 0.55; e.aimX = dx; e.aimY = dy; }
+        } else if (e.state === 'aim') {
+          e.vx *= 0.8; e.vy *= 0.8;
+          e.aimX = dx; e.aimY = dy;               // tracks until the last moment
+          if (e.stateT <= 0.18) { /* lock */ e.aimX = e.lockX !== undefined ? e.lockX : dx; e.aimY = e.lockY !== undefined ? e.lockY : dy; }
+          if (e.stateT > 0.18) { e.lockX = dx; e.lockY = dy; }
+          if (e.stateT <= 0) { e.state = 'charge'; e.stateT = 0.42; tone(980, 0.1, 'square', 0.03, 1400); }
+        } else if (e.state === 'charge') {
+          e.vx = e.aimX * 470 * speedMul; e.vy = e.aimY * 470 * speedMul;
+          if (e.stateT <= 0) { e.state = 'stalk'; e.stateT = 1.0 + Math.random() * 0.6; e.lockX = undefined; }
+        }
       }
-      summons.splice(i, 1);
-    }
-  }
-}
-
-function drawSummonBoss(x,y,percentage, size){
-  ctx.translate(x,y);
-  ctx.beginPath();
-  setContextAtrribute(-1,1,'rgba(210,0,0,0.9)')
-  ctx.arc(0,0,mapPixels*(1-percentage),0, Math.PI*2);
-  ctx.stroke();
-  ctx.fill();
-  ctx.beginPath();
-  setContextAtrribute(0);
-  if(percentage<0.3){
-    ctx.moveTo(-size*percentage/0.3,0);
-    ctx.lineTo(size*percentage/0.3,0);
-  }else{
-    setContextAtrribute(0,1);
-    ctx.bezierCurveTo(-size, 0, 0, -size*percentage/3.5, size, 0);
-    ctx.bezierCurveTo(size, 0, 0, size*percentage/3.5, -size, 0);
-    ctx.fill();
-  }
-  ctx.closePath();
-  ctx.translate(-x,-y);
-}
-
-function drawSummons(){
-  ctx.beginPath();
-  for (var i = 0; i < summons.length; i++) {
-    var summon=summons[i];
-    var enemyType = summon[4][2];
-    var size = necronomicon[enemyType][0];
-    var percentage = easeOutQuad(summon[2],1,-1, summon[3]);
-    var x = summon[0]+viewPort[0]+shakeScreen[0];
-    var y = summon[1]+viewPort[1]+shakeScreen[1];
-    if(enemyType==14){
-      drawSummonBoss(x, y,percentage, size);
-      continue
-    }
-    setContextAtrribute(-1,0,'rgba(38,82,255,'+percentage+')');
-    ctx.fillRect(x-percentage*size, y-percentage*size, percentage*size*2, percentage*size*2);
-  }
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-}
-
-function scheduleSummon(x,y,time, element){
-  if(element[2]==14){
-    time *=2;
-    play(bossSummon);
-  }
-  summons.push([x, y, time, time, element])
-}
-
-var alSequence=[10,10,11,11,11,12,12,10,10,11,13,10,11,12,12];
-var alIndex =0;
-
-function updateTrigger(){
-  if(times.length>0&&score>times[0]){
-    var trigger  = triggers[times.splice(0,1)[0]];
-    var type = trigger.splice(0,1)[0];
-    switch(type){
-      case 0:
-        trigger[0]=(trigger[0]+0.5)*tileset;
-        trigger[1]=(trigger[1]+0.5)*tileset;
-        scheduleSummon(trigger[0], trigger[1], 1, trigger);
-      break;
-      case 1:
-        trigger[0].play();
-      break;
-      case 2:
-        GLITCHS = trigger;
-      break;
-      case 3:
-        play(trigger[0])
-      break;
-      case 4:
-        trigger[0].tempo = trigger[1];
-        if(trigger[1]==138){trigger[0].stop();trigger[0].play()}
-      break;
-      case 5:
-        message = trigger[0];
-      break;
-      case 6:
-        launchBanner(trigger[0]);
-      break;
-      case 7:
-        trigger[0].stop()
-      break;
-      case 8:
-        wave = trigger[0]
-      break;
-    }
-
-  }else if(times.length==0){  // to infinite mode 
-    if(alIndex++>=alSequence.length){
-      alIndex=0;
-    }
-    triggers[score+5000] = [0,~~(getRandomValue(21)),~~(getRandomValue(21)),alSequence[alIndex]]
-    times.push(score+5000)
-  }
-}
-
-// ---- corruption.js
-//corrupt algorithm 
-function corruptZone(x, y, radius){
-  var col = ~~(x/tileset);
-  var row = ~~(y/tileset);
-  var r = Math.ceil(radius/tileset);
-  for(var j = row-r; j < row+r; j++){
-    if(typeof(map[j])=='undefined') continue;
-    for(var i = col-r; i < col+r; i++){
-      if(map[j][i]==1||getHypo((j+0.5)*tileset-y, (i+0.5)*tileset-x)>=radius) continue;
-      map[j][i]=1;
-    }
-  }
-}
-
-function removeCorruption(x, y, radius){
- var col = ~~(x/tileset);
-  var row = ~~(y/tileset);
-  var r = Math.ceil(radius/tileset);
-  for(var j = row-r; j < row+r; j++){
-    if(typeof(map[j])=='undefined') continue;
-    for(var i = col-r; i < col+r; i++){
-      if(map[j][i]==1||getHypo((j+0.5)*tileset-y, (i+0.5)*tileset-x)<=radius){
-        map[j][i]=0;
+      e.x += e.vx * wdt; e.y += e.vy * wdt;
+      e.x = clamp(e.x, e.r, W - e.r); e.y = clamp(e.y, e.r, H - e.r);
+      /* separation so swarms stay readable */
+      for (var j = 0; j < S.enemies.length; j++) {
+        if (j === i) continue;
+        var o = S.enemies[j], d2 = dist2(e.x, e.y, o.x, o.y), rr = e.r + o.r;
+        if (d2 > 0.01 && d2 < rr * rr) {
+          var d = Math.sqrt(d2), push = (rr - d) / d * 0.32;
+          e.x += (e.x - o.x) * push; e.y += (e.y - o.y) * push;
+        }
+      }
+      /* touch = damage */
+      if (p.invuln <= 0 && p.warpT <= 0 && dist2(e.x, e.y, p.x, p.y) < (e.r + p.r - 3) * (e.r + p.r - 3)) {
+        hurtPlayer(e.x, e.y);
+        killEnemy(i, false);
+        if (screen !== 'play') return;
       }
     }
-  } 
-}
 
-// ---- enemies.js
-var necronomicon = [
-// normal enemies 
-//size, angle, summonTime, type, hits, xpoints, ypoints, customData:angleTarget, customData: angleMomentum, anglediff, speed
-// 0: basic square
-[15,    0,     0,          0,    1, [1,0.25,-1,0.25],[0,-0.75,0,0.75],                 0, 3,0.1,1.1],
-// 1: simple killer
-[15,    0,     0,          1,    4, [1,0.3,0,-2,0,0.3], [0,1,0.3,0,-0.3,-1], 0, 3,0.05,0.8],
-// 2: follower 
-[8,    0,     0,           2,    2, [1,0.25,-1,0.25],[0,-0.5,0,0.5],0, 3.5,0.15,1.6],
-// 3: heavy killer
-[20,    0,     0,          3,    9, [0,0.25,0.75,0.75,1,0.75,0.75,0.25,0,-0.25,-0.75,-0.75,-1,-0.75,-0.75,-0.25], [-1,-0.75,-0.75,-0.25,0,0.25,0.75,0.75,1,0.75,0.75,0.25,0,-0.25,-0.75,-0.75], 0, 1,0.12,1.05],
-//4: guardian
-[12,    0,     0,          4,    5, [0,0.25,1,0.25,0,-0.25,-1,-0.25], [-1,-0.25,0,0.25,1,0.25,0,-0.25],                 0, 3,0.03,2.5, 0,0,0], // last two parameters, x y to turnon radiis
-//5: bullet basic triangle
-[3,    0,     0,           5,    150, [1,-1,-1], [0,1,-1],0, 0,0,1.4], // last two parameters, x y to turnon radiis
-//6: totem seed - countdown=13 
-[16,   0,     0,           6,    9, [1,0.25,-1,0.25],[0,-0.75,0,0.75], 0,0,0,0.6,3.5],
-//7: totem seed - countdown=13 
-[18,   0,     0,           7,    8, [1,0.25,-1,0.25],[0,0.75,0,-0.75], 0,0,0,0.8,2.5],
-//8: nothing decided
-[20,   0,     0,           8,   7, [1,0.25,-1,0.25],[0,0.75,0,-0.75], 0,0,0,1.2,1.5],
-//9: nothing decided 
-,
-// spawners 10 -- por si acaso
-//size, angle, hitEffect, type, hits, xpoints, ypoints, customData:nextInvocation, corruptionPower, corruptionRatio
-//pyramid solid
-[tileset/2, 0, 0, 10, 9, [[-1,0,0],[0,0,1],[-1,1,0]], [[-1.5,-0.5,0.5],[-0.5,0.5,-1.5],[-1.5,-1.5,-0.5]], 100, 0,7],
-//cube solid 
-[tileset/2, 0, 0, 11, 10, [[-1,0,0,-1],[1,0,0,1],[-1,0,1,0],[-1,0,1,0],[-1,0,0,-1],[1,0,0,1]], [[-1.25,-0.5,0.8,0.25],[-1.25,-0.5,0.8,0.25],[-1.25,-0.5,-1.25,-1.8],[0.25,-0.5,0.25,0.8],[0.25,-0.5,-1.8,-1.25],[0.25,-0.5,-1.8,-1.25]], 100, 0,6],
-//prism solid 
-[tileset*0.8, 0, 0, 12, 15, [[-0.5,0,0.5,0],[-0.5,0,0],[0.5,0,0],[-0.5,0,0],[0.5,0,0]], [[-0.75,-1,-0.75,-0.5],[-0.75,-0.5,0.25],[-0.75,-0.5,0.25],[-0.75,-1.75,-0.5],[-0.75,-1.75,-0.5]], 0.9, 0,4,0.004],
-// st
-[tileset*1.2, 0, 0, 13, 50, [[0,-0.75,0],[0,0.75,0],[-0.75,0.75,0],[-0.75,0.75,0],[-0.35,0.35,0]], [[-1,0.5,0],[-1,0.5,0],[0.5,0.5,0],[-0.5,-0.5,1],[0.25,0.25,-0.5]], 0.9, 0,13,0.1],
-// flower of fucking life - summon counter=13 
-[tileset*2.5, 0, 0, 14, 200, [], [], 0.9, 0,60,0.003, 1,0,[6,7,6,7,8]]
-];
+    /* bullets */
+    for (var b = S.bullets.length - 1; b >= 0; b--) {
+      var bl = S.bullets[b];
+      bl.t += dt;
+      bl.x += bl.vx * dt; bl.y += bl.vy * dt;
+      if (bl.t > 1.1 || bl.x < -10 || bl.x > W + 10 || bl.y < -10 || bl.y > H + 10) { S.bullets.splice(b, 1); continue; }
+      var hit = false;
+      for (var e2 = S.enemies.length - 1; e2 >= 0; e2--) {
+        var en = S.enemies[e2];
+        if (dist2(bl.x, bl.y, en.x, en.y) < (en.r + 4) * (en.r + 4)) {
+          en.hp -= 1; en.flash = 1; hit = true;
+          en.x += bl.vx * 0.012; en.y += bl.vy * 0.012;
+          if (en.hp <= 0) killEnemy(e2, true);
+          break;
+        }
+      }
+      if (!hit) {
+        for (var q = S.pylons.length - 1; q >= 0; q--) {
+          var py2 = S.pylons[q];
+          if (dist2(bl.x, bl.y, py2.x, py2.y) < (py2.r + 4) * (py2.r + 4)) {
+            py2.hp -= 1; py2.flash = 1; hit = true;
+            burst(bl.x, bl.y, 3, '#ffd166', 120);
+            if (py2.hp <= 0) destroyPylon(q);
+            break;
+          }
+        }
+      }
+      if (hit) S.bullets.splice(b, 1);
+    }
 
-var invocationTimes={
-  10: 2800,
-  11: 2600,
-  12: 60,
-  13:200
-}
+    /* pickups */
+    for (var u = S.pickups.length - 1; u >= 0; u--) {
+      var pk = S.pickups[u];
+      pk.t += wdt;
+      var pdx = p.x - pk.x, pdy = p.y - pk.y, pd = Math.hypot(pdx, pdy) || 1;
+      if (pd < 96) { pk.x += pdx / pd * 300 * dt; pk.y += pdy / pd * 300 * dt; }
+      if (pd < p.r + 12) {
+        collectPickup(pk);
+        S.pickups.splice(u, 1);
+      } else if (pk.t > 14) S.pickups.splice(u, 1);
+    }
 
-var totemDieShakes = 0;
+    /* particles + texts */
+    S.parts = S.parts.filter(function (pt) { pt.t += dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vx *= 0.92; pt.vy *= 0.92; return pt.t < pt.life; });
+    S.texts = S.texts.filter(function (t) { t.t += dt; t.y -= 34 * dt; return t.t < 0.9; });
+    S.shake = Math.max(0, S.shake - dt * 26);
+    S.flash = Math.max(0, S.flash - dt * 2.4);
 
-function summonGuardian(enemy, j){
-  var newEnemy = createEnemy([enemy[0]+Math.cos(Math.PI*j/3)*10,enemy[1]+Math.sin(Math.PI*j/3)*10, 4])
-  newEnemy[13] = enemy;
-  newEnemy[9] = getAngle(newEnemy, enemy); 
-  newEnemy[3] = newEnemy[9]+enemy[11];
-  newEnemy[15]=0;
-  newEnemy[16]=0;
-  enemies.push(newEnemy);
-}
+    /* wave clear / advance */
+    if (S.waveState === 'fight' && S.pylons.length === 0 && S.enemies.length === 0) {
+      S.waveState = 'clear'; S.waveT = 1.7;
+      var bonus = 150 + S.wave * 50;
+      addScore(bonus, p.x, p.y - 34);
+      sfx.clear();
+      if (S.wave >= 6) { victory(); return; }
+      banner('Wave ' + S.wave + ' clear! +' + Math.round(bonus * MODES[mode].points));
+      announce('Wave ' + S.wave + ' clear.');
+    } else if (S.waveState === 'clear') {
+      S.waveT -= dt;
+      if (S.waveT <= 0) { S.wave += 1; setupWave(S.wave); }
+    }
+    updateHud();
+  }
 
-// values: x, y, type
-function createEnemy(values){
-  var enemy = values.slice(0,2).concat(necronomicon[values[2]].slice(0));
-
-  if(enemy[5]==12||enemy[5]==14){
-    for (var j = 0; j<6; j++) {
-      summonGuardian(enemy, j);
+  function killEnemy(idx, byPlayer) {
+    var e = S.enemies[idx];
+    S.enemies.splice(idx, 1);
+    burst(e.x, e.y, e.kind === 'cube' ? 22 : 12, e.kind === 'cube' ? '#7fd4e8' : e.kind === 'tri' ? '#c9b8ff' : e.kind === 'ring' ? '#ffd166' : '#ff5d8f', 210);
+    if (byPlayer) {
+      S.kills += 1;
+      addScore(KIND[e.kind].pts, e.x, e.y - 14);
+      sfx.pop();
+      var drop = Math.random();
+      if (e.kind === 'cube' && drop < 0.3) S.pickups.push({ kind: 'rapid', x: e.x, y: e.y, t: 0 });
+      else if (drop < 0.42) S.pickups.push({ kind: 'bit', x: e.x, y: e.y, t: 0 });
     }
   }
-// for (var j = 0; j<12; j++) { for the last enemy 
-// var newEnemy = createEnemy([enemy[0]+Math.cos(Math.PI*2*j/12+0.1)*10,enemy[1]+Math.sin(Math.PI*2*j/12+0.1)*10, 4])
-  return enemy;
-}
+  function destroyPylon(idx) {
+    var py = S.pylons[idx];
+    S.pylons.splice(idx, 1);
+    burst(py.x, py.y, 46, '#ff5d8f', 320);
+    burst(py.x, py.y, 26, '#ffd166', 220);
+    S.shake = reduced ? 0 : 9; S.flash = 0.5;
+    sfx.boom();
+    addScore(py.grand ? 600 : 200, py.x, py.y - 40);
+    floatText(py.x, py.y - 62, 'PYLON DOWN', '#7fd4e8');
+    announce('Pylon destroyed. ' + S.pylons.length + ' left.');
+    /* shockwave clears nearby small glitches */
+    for (var i = S.enemies.length - 1; i >= 0; i--) {
+      var e = S.enemies[i];
+      if (dist2(e.x, e.y, py.x, py.y) < 130 * 130 && e.kind !== 'cube') killEnemy(i, true);
+    }
+    for (var n = 0; n < 4; n++) S.pickups.push({ kind: 'bit', x: py.x + (Math.random() - 0.5) * 70, y: py.y + (Math.random() - 0.5) * 70, t: 0 });
+    updateHud(true);
+  }
+  function collectPickup(pk) {
+    if (pk.kind === 'bit') {
+      S.bits += 1; addScore(5); sfx.bit();
+      if (S.bits >= 12) {
+        S.bits = 0;
+        if (S.hearts < 6) { S.hearts += 1; floatText(S.player.x, S.player.y - 30, '+1 ♥', '#ff8fab'); sfx.heart(); announce('Heart mended. ' + S.hearts + ' hearts.'); }
+        else addScore(100, S.player.x, S.player.y - 30);
+      }
+    } else if (pk.kind === 'rapid') {
+      S.player.rapid = 6; floatText(S.player.x, S.player.y - 30, 'RAPID FIRE', '#ffd166'); sfx.heart();
+      announce('Rapid fire for 6 seconds.');
+    }
+    updateHud(true);
+  }
+  function hurtPlayer(fromX, fromY) {
+    var p = S.player;
+    S.hearts -= 1;
+    p.invuln = 1.4;
+    S.shake = reduced ? 0 : 7; S.flash = 0.65;
+    sfx.hurt();
+    burst(p.x, p.y, 18, '#ff7a66', 240);
+    var dx = p.x - fromX, dy = p.y - fromY, l = Math.hypot(dx, dy) || 1;
+    p.x = clamp(p.x + dx / l * 46, p.r + 4, W - p.r - 4);
+    p.y = clamp(p.y + dy / l * 46, p.r + 4, H - p.r - 4);
+    updateHud(true);
+    if (S.hearts <= 0) {
+      if (mode === 'gentle') {
+        S.hearts = MODES.gentle.hearts; S.bits = 0;
+        banner('Patch rebuilt — wave ' + S.wave + ' again');
+        announce('You were scrapped. Gentle mode rebuilds you on the same wave.');
+        setupWave(S.wave);
+      } else {
+        gameOver();
+      }
+    } else {
+      announce('Hit! ' + S.hearts + (S.hearts === 1 ? ' heart' : ' hearts') + ' left.');
+    }
+  }
 
-//draw methods 
-
-function drawFace(xPath, yPath, size, index, color){
-  ctx.beginPath();
-  var value = 125-index*20;
-  setContextAtrribute(-1,1,'rgba('+color+')');
-  path(xPath, yPath,size)
-  ctx.closePath();
-  ctx.fill()
-  ctx.stroke()
-}
-
-function pathEnemy(enemy){
-  ctx.rotate(enemy[9])
-  path(enemy[7], enemy[8], enemy[2])
-  //ctx.strokeRect(enemy[7][0], enemy[8][1], enemy[2]*2, enemy[2]*2)  
-  ctx.rotate(-enemy[9])
-}
-var flowerOfpoints = [];
-for (var i = 0; i < 6; i++) {
-  var angle = (i-3)*Math.PI/3+Math.PI/6;
-  var x = Math.cos(angle);
-  var y = Math.sin(angle);
-  flowerOfpoints.push(x,y);
-}
-function drawFlowerOfLife(enemy){
-  var color = 'hsla('+enemy[3]*20+',50%,60%, 0.5)';
-  setContextAtrribute(-1,2,2);
-  ctx.beginPath();
-  setContextAtrribute(-1,0,enemy[4]>0?colors[3]:color);
-  var relativeSize = enemy[2]/3.5;
-  ctx.arc(0,0, relativeSize/2, 0, Math.PI*2, false);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.bezierCurveTo(-relativeSize, 0, 0, -relativeSize, relativeSize, 0);
-  ctx.bezierCurveTo(relativeSize, 0, 0, relativeSize, -relativeSize, 0);
-  ctx.stroke(); 
-  ctx.rotate(enemy[3]);
-  for (var i = 0; i < 6; i++) {
-    var x= flowerOfpoints[i*2];
-    var y= flowerOfpoints[i*2+1]
-    var angle = (i-3)*Math.PI/3;
-    ctx.beginPath(); 
-    ctx.arc(4*x*relativeSize,4*y*relativeSize, relativeSize, 0, Math.PI*2, false);
+  /* ---------- drawing ---------- */
+  function pal() {
+    return dark()
+      ? { bg: '#10142e', grid: '#232c5e', edge: '#3b4a9e', ink: '#f2f5ff' }
+      : { bg: '#e9eefc', grid: '#c3cdef', edge: '#8fa3e8', ink: '#232a52' };
+  }
+  function drawShape(kind, x, y, r, rot, fill, flash) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rot || 0);
+    ctx.fillStyle = flash > 0.4 ? '#ffffff' : fill;
+    ctx.strokeStyle = dark() ? '#0b0e22' : '#232a52'; ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    if (kind === 'shard') { ctx.moveTo(0, -r); ctx.lineTo(r, 0); ctx.lineTo(0, r); ctx.lineTo(-r, 0); }
+    else if (kind === 'cube') { var s = r * 0.92; ctx.rect(-s, -s, s * 2, s * 2); }
+    else if (kind === 'tri') { ctx.moveTo(r, 0); ctx.lineTo(-r * 0.85, r * 0.85); ctx.lineTo(-r * 0.85, -r * 0.85); }
+    else if (kind === 'hex') { for (var i = 0; i < 6; i++) { var a = i * Math.PI / 3; i ? ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r) : ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r); } }
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    /* patterns so nothing depends on colour alone */
+    ctx.strokeStyle = 'rgba(11,14,34,.75)'; ctx.fillStyle = 'rgba(11,14,34,.8)'; ctx.lineWidth = 3;
+    if (kind === 'shard') { ctx.beginPath(); ctx.arc(0, 0, r * 0.26, 0, 6.29); ctx.fill(); }
+    else if (kind === 'cube') { ctx.beginPath(); ctx.moveTo(-r * 0.92, -r * 0.32); ctx.lineTo(r * 0.92, -r * 0.32); ctx.moveTo(-r * 0.92, r * 0.32); ctx.lineTo(r * 0.92, r * 0.32); ctx.stroke(); }
+    else if (kind === 'tri') { ctx.beginPath(); ctx.moveTo(-r * 0.45, -r * 0.42); ctx.lineTo(-r * 0.45, r * 0.42); ctx.stroke(); }
+    else if (kind === 'hex') { ctx.beginPath(); ctx.arc(0, 0, r * 0.42, 0, 6.29); ctx.stroke(); }
+    ctx.restore();
+  }
+  function draw() {
+    var c = pal(), p = S.player;
+    ctx.save();
+    if (S.shake > 0) ctx.translate((Math.random() - 0.5) * S.shake, (Math.random() - 0.5) * S.shake);
+    ctx.fillStyle = c.bg; ctx.fillRect(-14, -14, W + 28, H + 28);
+    ctx.strokeStyle = c.grid; ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    for (var gx = 60; gx < W; gx += 60) { ctx.moveTo(gx, 0); ctx.lineTo(gx, H); }
+    for (var gy = 60; gy < H; gy += 60) { ctx.moveTo(0, gy); ctx.lineTo(W, gy); }
     ctx.stroke();
+    ctx.strokeStyle = c.edge; ctx.lineWidth = 4; ctx.strokeRect(2, 2, W - 4, H - 4);
+
+    /* corruption zones: hatched disc + ✕ ring, slows Patch */
+    S.pylons.forEach(function (py) {
+      ctx.save();
+      ctx.beginPath(); ctx.arc(py.x, py.y, py.corrupt, 0, 6.29); ctx.clip();
+      ctx.fillStyle = dark() ? 'rgba(255,93,143,.13)' : 'rgba(214,40,90,.13)';
+      ctx.fillRect(py.x - py.corrupt, py.y - py.corrupt, py.corrupt * 2, py.corrupt * 2);
+      ctx.strokeStyle = dark() ? 'rgba(255,93,143,.4)' : 'rgba(190,30,80,.45)'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (var d = -py.corrupt * 2; d < py.corrupt * 2; d += 17) {
+        ctx.moveTo(py.x + d, py.y - py.corrupt); ctx.lineTo(py.x + d + py.corrupt, py.y + py.corrupt);
+      }
+      ctx.stroke();
+      ctx.restore();
+      ctx.save();
+      ctx.strokeStyle = '#ff5d8f'; ctx.lineWidth = 2.4; ctx.setLineDash([8, 7]);
+      ctx.beginPath(); ctx.arc(py.x, py.y, py.corrupt, 0, 6.29); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#ff5d8f'; ctx.font = '900 17px system-ui, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('✕', py.x, py.y - py.corrupt - 6);
+      ctx.restore();
+    });
+
+    /* pickups */
+    S.pickups.forEach(function (pk) {
+      var bob = reduced ? 0 : Math.sin(S.time * 5 + pk.x) * 3;
+      if (pk.kind === 'bit') {
+        ctx.save(); ctx.translate(pk.x, pk.y + bob); ctx.rotate(Math.PI / 4);
+        ctx.fillStyle = '#ffd166'; ctx.strokeStyle = dark() ? '#0b0e22' : '#232a52'; ctx.lineWidth = 2;
+        ctx.fillRect(-6, -6, 12, 12); ctx.strokeRect(-6, -6, 12, 12); ctx.restore();
+      } else {
+        ctx.save(); ctx.translate(pk.x, pk.y + bob);
+        ctx.fillStyle = '#ffd166'; ctx.strokeStyle = dark() ? '#0b0e22' : '#232a52'; ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        for (var i = 0; i < 10; i++) { var a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? 6 : 13; i ? ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr) : ctx.moveTo(Math.cos(a) * rr, Math.sin(a) * rr); }
+        ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.restore();
+      }
+    });
+
+    /* pylons */
+    S.pylons.forEach(function (py) {
+      var pulse = reduced ? 1 : 1 + Math.sin(py.pulse) * 0.05;
+      drawShape(py.shape, py.x, py.y, py.r * pulse, py.shape === 'hex' ? S.time * 0.25 : 0, '#ff5d8f', py.flash);
+      ctx.save();
+      ctx.fillStyle = '#ffd166'; ctx.strokeStyle = dark() ? '#0b0e22' : '#232a52'; ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.arc(py.x, py.y, py.grand ? 13 : 9, 0, 6.29); ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 3.4; ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (var s2 = 0; s2 < 3; s2++) {
+        var aa = -Math.PI / 2 + s2 * 2.09 + (reduced ? 0 : Math.sin(py.pulse + s2) * 0.2);
+        ctx.moveTo(py.x + Math.cos(aa) * (py.r + 4), py.y + Math.sin(aa) * (py.r + 4));
+        ctx.lineTo(py.x + Math.cos(aa) * (py.r + 15), py.y + Math.sin(aa) * (py.r + 15));
+      }
+      ctx.stroke();
+      /* hp bar with pips */
+      var bw = py.r * 2, frac = Math.max(0, py.hp / py.maxHp);
+      ctx.fillStyle = dark() ? 'rgba(255,255,255,.22)' : 'rgba(35,42,82,.22)';
+      ctx.fillRect(py.x - bw / 2, py.y + py.r + 10, bw, 7);
+      ctx.fillStyle = '#ff5d8f';
+      ctx.fillRect(py.x - bw / 2, py.y + py.r + 10, bw * frac, 7);
+      ctx.strokeStyle = dark() ? '#0b0e22' : '#232a52'; ctx.lineWidth = 1.6;
+      ctx.strokeRect(py.x - bw / 2, py.y + py.r + 10, bw, 7);
+      ctx.restore();
+    });
+
+    /* triangle telegraphs */
+    S.enemies.forEach(function (e) {
+      if (e.kind === 'tri' && e.state === 'aim') {
+        ctx.save();
+        ctx.strokeStyle = '#c9b8ff'; ctx.lineWidth = 3; ctx.setLineDash([9, 8]);
+        ctx.beginPath(); ctx.moveTo(e.x, e.y);
+        ctx.lineTo(e.x + e.aimX * 240, e.y + e.aimY * 240); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#c9b8ff'; ctx.font = '900 24px system-ui, sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText('!', e.x, e.y - e.r - 10);
+        ctx.restore();
+      }
+    });
+
+    /* enemies */
+    S.enemies.forEach(function (e) {
+      if (e.kind === 'ring') {
+        ctx.save(); ctx.translate(e.x, e.y);
+        ctx.strokeStyle = e.flash > 0.4 ? '#ffffff' : '#ffd166'; ctx.lineWidth = 7;
+        ctx.beginPath(); ctx.arc(0, 0, e.r - 3, 0, 6.29); ctx.stroke();
+        ctx.strokeStyle = dark() ? '#0b0e22' : '#232a52'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(0, 0, e.r + 1, 0, 6.29); ctx.stroke();
+        ctx.beginPath(); ctx.arc(0, 0, e.r - 7, 0, 6.29); ctx.stroke();
+        ctx.fillStyle = '#ffd166'; ctx.beginPath(); ctx.arc(0, 0, 4, 0, 6.29); ctx.fill();
+        ctx.restore();
+      } else {
+        var rot = e.kind === 'tri' ? Math.atan2(e.vy, e.vx) : (reduced ? 0.4 : e.spin * 0.6);
+        drawShape(e.kind, e.x, e.y, e.r, rot,
+          e.kind === 'cube' ? '#7fd4e8' : e.kind === 'tri' ? '#c9b8ff' : '#ff5d8f', e.flash);
+      }
+      if (e.maxHp > 2 && e.hp < e.maxHp) {
+        ctx.fillStyle = dark() ? 'rgba(255,255,255,.25)' : 'rgba(35,42,82,.25)';
+        ctx.fillRect(e.x - e.r, e.y - e.r - 11, e.r * 2, 5);
+        ctx.fillStyle = '#2e9f8a';
+        ctx.fillRect(e.x - e.r, e.y - e.r - 11, e.r * 2 * (e.hp / e.maxHp), 5);
+      }
+    });
+
+    /* bullets */
+    ctx.save();
+    ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 4.6; ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.arc(2*x*relativeSize,2*y*relativeSize, relativeSize, 0, Math.PI*2, false);
+    S.bullets.forEach(function (b) { ctx.moveTo(b.x - b.vx * 0.016, b.y - b.vy * 0.016); ctx.lineTo(b.x, b.y); });
     ctx.stroke();
+    ctx.restore();
+
+    /* particles */
+    S.parts.forEach(function (pt) {
+      ctx.globalAlpha = 1 - pt.t / pt.life;
+      ctx.fillStyle = pt.color;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, 6.29); ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+
+    /* Patch */
+    var blink = p.invuln > 0 && p.invuln < 2 && p.warpT <= 0 && Math.floor(S.time * 14) % 2 === 0;
+    ctx.save(); ctx.translate(p.x, p.y);
+    if (blink) ctx.globalAlpha = 0.35;
+    ctx.rotate(p.aim);
+    ctx.fillStyle = '#ffd166'; ctx.strokeStyle = dark() ? '#0b0e22' : '#232a52'; ctx.lineWidth = 2.2;
+    ctx.beginPath(); ctx.rect(10, -4.5, 17, 9); ctx.fill(); ctx.stroke();   // blaster
+    ctx.restore();
+    ctx.save(); ctx.translate(p.x, p.y);
+    if (blink) ctx.globalAlpha = 0.35;
+    ctx.fillStyle = '#ff7a66';                                              // coral scarf
+    ctx.beginPath(); ctx.moveTo(-9, 8); ctx.lineTo(-30, 17); ctx.lineTo(-8, 15); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#2e9f8a';
+    ctx.beginPath(); ctx.arc(0, 0, p.r, 0, 6.29); ctx.fill();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3.2;
+    ctx.beginPath(); ctx.arc(0, 0, p.r, 0, 6.29); ctx.stroke();
+    ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(0, -p.r); ctx.lineTo(0, -p.r - 11); ctx.stroke();
+    ctx.fillStyle = '#ffd166';                                              // star antenna
     ctx.beginPath();
-    ctx.moveTo(x*relativeSize*4,y*relativeSize*4);
-    ctx.lineTo(relativeSize*4*flowerOfpoints[(i*2+2)%12],relativeSize*4*flowerOfpoints[(i*2+3)%12]);
-    ctx.lineTo(relativeSize*4*flowerOfpoints[(i*2+6)%12],relativeSize*4*flowerOfpoints[(i*2+7)%12]);
-    ctx.moveTo(x*relativeSize*2,y*relativeSize*2);
-    ctx.lineTo(relativeSize*2*flowerOfpoints[(i*2+2)%12],relativeSize*2*flowerOfpoints[(i*2+3)%12]);
-    ctx.lineTo(relativeSize*2*flowerOfpoints[(i*2+6)%12],relativeSize*2*flowerOfpoints[(i*2+7)%12]);
-    ctx.stroke();
-  }
-  ctx.beginPath();
-  ctx.rotate(-enemy[3]);
-
-}
-
-// greater the percentage blink fast
-function blink(percentage, i){
-  if(percentage>0.99) return 1;
-  var value = percentage*100;
-  var umbral = 1/(percentage);
-  return value%(umbral)>(umbral/2)?1:0;
-}
-var blinkValues={};
-for (var i = 0; i < 10000; i++) {
-  blinkValues[(i/10000).toFixed(4)] = blink(i/10000, i)
-}
-
-function pathTotem(totem){
-  var loading = (invocationTimes[totem[5]]-totem[9])/invocationTimes[totem[5]];
-  var green = totem[4]>0?-55:~~(200*loading)*blinkValues[loading.toFixed(4)];
-  //setContextAtrribute(totem[4]>0?15:green==0?16:17)
-  setContextAtrribute(16)
-  for(var i = 0; i < totem[7].length; i++){
-    drawFace(totem[7][i], totem[8][i], totem[2], i, [80+totem[4],55+green,130+~~(green/2),totem[4]>0?0.9:0.2]);
-  }
-}
-
-function drawEnemy(enemy){
-  if(enemy[0]+viewPort[0]<20||enemy[0]+viewPort[0]>W-20||enemy[1]+viewPort[1]<20||enemy[1]+viewPort[1]>H-20) return;
-  var offsetX = enemy[0]+viewPort[0]+shakeScreen[0]+randomSign()*enemy[4]/40; // 20 /2 width/2
-  var value = (enemy[5]>9?Math.sin((frame/50)%(Math.PI*2))*5+5:0);
-  var offsetY = enemy[1]+viewPort[1]+shakeScreen[1]+randomSign()*enemy[4]/40-value;
-  ctx.translate(offsetX, offsetY);
-  ctx.beginPath();
-  if(enemy[5]<10){
-    setContextAtrribute(enemy[5]+24);//temporal
-    //setContextAtrribute(-1,0,'hsla('+enemy[5]*36+',50%,60%,0.8)');
-    setContextAtrribute(-1,2,2);
-    pathEnemy(enemy);
-  }else if(enemy[5]==14){
-    drawFlowerOfLife(enemy,1);
-  }else {
-    setContextAtrribute(-1,2,2);
-    pathTotem(enemy);
-  }
-  ctx.closePath();
-  ctx.stroke();
-  ctx.translate(-offsetX, -offsetY)
-}
-
-var spawns = {
-  10: function(enemy){
-    for (var j = 0; j<9; j++) {
-      if(j==4) continue;  //summon especial
-      var x = enemy[0]+(j%3-1)*tileset;
-      var y = enemy[1]+(~~(j/3)-1)*tileset;
-      scheduleSummon(x,y,0.65,[x,y,j==1?1:0]);
-      //var newEnemy = createEnemy([enemy[0]+(j%3-1)*tileset,enemy[1]+(~~(j/3)-1)*tileset, j==1?1:0])
-      //enemies.push(newEnemy);
+    for (var si = 0; si < 10; si++) { var sa = -Math.PI / 2 + si * Math.PI / 5, sr = si % 2 ? 3.4 : 7.6; var sx2 = Math.cos(sa) * sr, sy2 = -p.r - 17 + Math.sin(sa) * sr; si ? ctx.lineTo(sx2, sy2) : ctx.moveTo(sx2, sy2); }
+    ctx.closePath(); ctx.fill();
+    var ex = Math.cos(p.aim) * 4, ey = Math.sin(p.aim) * 4;
+    ctx.fillStyle = '#10142e';
+    ctx.beginPath(); ctx.arc(-5.5 + ex, -2 + ey, 2.7, 0, 6.29); ctx.arc(5.5 + ex, -2 + ey, 2.7, 0, 6.29); ctx.fill();
+    if (p.rapid > 0) {
+      ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 2.6; ctx.setLineDash([6, 6]);
+      ctx.beginPath(); ctx.arc(0, 0, p.r + 8, 0, 6.29); ctx.stroke(); ctx.setLineDash([]);
     }
-    enemy[9]=invocationTimes[10];  // time to summon again 
-  },
-  11: function(enemy){
-    for (var j = 0; j<12; j++) {
-      if(j==4) continue;  //summon especial
-      var x = enemy[0]+(j%3-1)*tileset;
-      var y = enemy[1]+(~~(j/3)-1)*tileset;
-      scheduleSummon(x,y,0.65,[x,y,j==1?3:2])
-
-      //if(j==1) bigKiller = newEnemy;
-      //enemies.push(newEnemy);
-    }
-    enemy[9]=invocationTimes[11];
-  },
-  12: function(enemy){ // 
-    for (var i = 0; i < 2; i++) {
-      var newEnemy = createEnemy([enemy[0],enemy[1], 5])
-      newEnemy[9] = enemy[3]+i*Math.PI;
-      enemies.push(newEnemy);
-    } 
-    enemy[9]=invocationTimes[12]; //crazy  0.3
-  },
-  13: function(enemy){
-    for (var i = 0; i < 6; i++) {
-      var newEnemy = createEnemy([enemy[0],enemy[1], 5])
-      newEnemy[9] = enemy[3]+(i-3)*Math.PI/3;
-      newEnemy[12]+=0.5;
-      enemies.push(newEnemy);
-    }
-    enemy[9]=45;
-  },
-  14:function(enemy){
-    for (var i = 0; i < 6; i++) {
-      var newEnemy = createEnemy([enemy[0],enemy[1], 5])
-      newEnemy[9] = enemy[3]+(i-3)*Math.PI/3+Math.PI/6;
-      newEnemy[12]-=0.6;
-      enemies.push(newEnemy);
-    } 
-    if(enemy[13]%16==0){
-      var newEnemy = createEnemy([enemy[0],enemy[1], enemy[15][enemy[14]%enemy[15].length]]);
-      newEnemy[9] = enemy[3]/2;
-      enemies.push(newEnemy);
-      enemy[14]++;
-    }
-    if(enemy[13]%100==0){
-      for (var j = 0; j<6; j++) {
-        summonGuardian(enemy, j);
-      }
-    }
-    enemy[9]=70; 
-    enemy[13]++;
-  }
-}
-
-// update methods   
-function updateEnemy(enemy,index){
-  // have zero life
-  if(enemy[6]<=0){
-    enemies.splice(index,1);
-    if(enemy[5]==5) return;
-    if(enemy[5]==14){
-      bannerEndMessage = true;
-    }
-    createParticles(enemy[0], enemy[1], enemy[2], necronomicon[enemy[5]][0],necronomicon[enemy[5]][0]*2,enemy[5]+24);
-    if(enemy[5]>9){
-      removeCorruption(enemy[0], enemy[1], enemy[10]);
-      totemDieShakes=4;
-      play(totemDestroyed);
-    }else{
-      play(enemyDie);
-    }
-    return;
-  }
-
-  if(enemy[4]>0){
-    enemy[4]-=50;
-  }
-  // miniom
-  if(enemy[5]<10){
-    if(enemy[10]*(enemy[9]-enemy[3])>0){
-      if(enemy[5]==2){//follower 
-        enemy[3] = getAngle(enemy, bigKiller||[0,0]);
-      }else if(enemy[5]==4){
-        enemy[3]+=enemy[9]+enemy[11];
-      }else{
-        enemy[3] = getAngle(enemy, hero);
-      }
-      enemy[10] = enemy[3]>enemy[9]?enemy[11]:-enemy[11];
+    ctx.restore();
+    if (p.slow) {
+      ctx.save();
+      ctx.fillStyle = '#ff5d8f'; ctx.font = '800 14px system-ui, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('SLOWED ✕', p.x, p.y + p.r + 22);
+      ctx.restore();
     }
 
-    var otherEnemy = collideElements(enemy);
-    if(enemy[5]==4){
-      enemy[9] +=enemy[10]*t;
-    }else if(enemy[5]!=3||(otherEnemy&&otherEnemy[5]==3)){  //type 3 dont collide with followers and collide with himself
-      enemy[9] +=(otherEnemy?-1:1)*enemy[10];
-    }else{
-      enemy[9] +=enemy[10];
+    /* floating texts */
+    ctx.save(); ctx.font = '900 19px system-ui, sans-serif'; ctx.textAlign = 'center';
+    S.texts.forEach(function (t) {
+      ctx.globalAlpha = 1 - t.t / 0.9;
+      ctx.fillStyle = t.color;
+      ctx.strokeStyle = dark() ? '#0b0e22' : '#ffffff'; ctx.lineWidth = 3.4;
+      ctx.strokeText(t.text, t.x, t.y); ctx.fillText(t.text, t.x, t.y);
+    });
+    ctx.restore(); ctx.globalAlpha = 1;
+
+    /* touch sticks */
+    [sticks.move, sticks.aim].forEach(function (st) {
+      if (!st) return;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,255,255,.65)'; ctx.lineWidth = 2.6;
+      ctx.beginPath(); ctx.arc(st.ox, st.oy, 46, 0, 6.29); ctx.stroke();
+      ctx.fillStyle = 'rgba(255,209,102,.85)';
+      ctx.beginPath(); ctx.arc(st.x, st.y, 19, 0, 6.29); ctx.fill();
+      ctx.restore();
+    });
+
+    /* warp meter, labelled */
+    var frac2 = p.warpCd <= 0 ? 1 : 1 - p.warpCd / 2.2;
+    ctx.save();
+    ctx.fillStyle = dark() ? 'rgba(10,14,34,.66)' : 'rgba(255,255,255,.75)';
+    ctx.beginPath(); ctx.roundRect(14, H - 46, 196, 32, 9); ctx.fill();
+    ctx.fillStyle = c.ink; ctx.font = '800 13px system-ui, sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText('WARP', 24, H - 25);
+    ctx.fillStyle = dark() ? 'rgba(255,255,255,.22)' : 'rgba(35,42,82,.22)';
+    ctx.fillRect(76, H - 36, 92, 12);
+    ctx.fillStyle = frac2 >= 1 ? '#ffd166' : '#8fa3e8';
+    ctx.fillRect(76, H - 36, 92 * frac2, 12);
+    ctx.fillStyle = c.ink; ctx.font = '800 12px system-ui, sans-serif';
+    ctx.fillText(Math.round(frac2 * 100) + '%', 174, H - 25);
+    ctx.restore();
+
+    if (S.flash > 0) {
+      ctx.fillStyle = 'rgba(255,93,143,' + (S.flash * 0.28) + ')';
+      ctx.fillRect(-14, -14, W + 28, H + 28);
     }
-    
-    if(enemy[5]==5){
-      enemy[6]-=t/10;
+    ctx.restore();
+  }
+
+  /* ---------- HUD / screens ---------- */
+  var el = {};
+  ['stat-score', 'stat-hearts', 'stat-wave', 'stat-pylons', 'stat-bits', 'banner', 'live',
+   'start', 'play', 'overlay', 'ov-title', 'ov-name', 'ov-text', 'ov-primary', 'ov-secondary',
+   'btn-play', 'btn-continue', 'record', 'btn-pause', 'btn-sound', 'btn-warp', 'stage']
+    .forEach(function (id) { el[id] = document.getElementById(id); });
+  var hudCache = {};
+  function setText(id, v) { if (hudCache[id] !== v) { hudCache[id] = v; el[id].textContent = v; } }
+  function updateHud(force) {
+    if (!S) return;
+    setText('stat-score', String(S.score));
+    setText('stat-hearts', '♥'.repeat(Math.max(0, S.hearts)) + '♡'.repeat(Math.max(0, Math.min(6, S.maxHearts) - S.hearts)));
+    setText('stat-wave', S.wave + '/6' + (S.loop ? ' ·L' + (S.loop + 1) : ''));
+    setText('stat-pylons', String(S.pylons.length));
+    setText('stat-bits', S.bits + '/12');
+    if (force) hudCache = hudCache; // values above already pushed
+  }
+  var bannerTimer = null;
+  function banner(text) {
+    el.banner.textContent = text;
+    el.banner.classList.add('show');
+    clearTimeout(bannerTimer);
+    bannerTimer = setTimeout(function () { el.banner.classList.remove('show'); }, 1700);
+  }
+  function announce(text) { el.live.textContent = text; }
+
+  function showStart() {
+    screen = 'start';
+    el.start.classList.remove('hidden');
+    el.play.classList.add('hidden');
+    el.overlay.classList.add('hidden');
+    document.querySelectorAll('.pp-seg [data-mode]').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-mode') === mode);
+      b.setAttribute('aria-pressed', b.getAttribute('data-mode') === mode ? 'true' : 'false');
+    });
+    var cont = store.get('continue', null);
+    if (cont && cont.wave > 1) {
+      el['btn-continue'].classList.remove('hidden');
+      el['btn-continue'].textContent = 'Continue — wave ' + cont.wave + ' (' + MODES[cont.mode].label + ', ' + cont.score + ' pts)';
+    } else el['btn-continue'].classList.add('hidden');
+    var best = store.get('best', {}), far = store.get('furthest', 0);
+    var parts = [];
+    if (best[mode]) parts.push('Best (' + MODES[mode].label + '): ' + best[mode]);
+    if (far) parts.push('Furthest wave: ' + far + '/6');
+    el.record.textContent = parts.join(' · ');
+    updateSoundBtn();
+  }
+  function startGame(cont) {
+    audio();
+    if (cont) { mode = cont.mode; store.set('mode', mode); newRun(cont.wave, cont.score, cont.loop); }
+    else newRun(1, 0, 0);
+    saveContinue();
+    screen = 'play';
+    el.start.classList.add('hidden');
+    el.overlay.classList.add('hidden');
+    el.play.classList.remove('hidden');
+    updateHud(true);
+  }
+  var overlayAction = null;
+  function showOverlay(eyebrow, title, text, primary, action) {
+    el['ov-title'].textContent = eyebrow;
+    el['ov-name'].textContent = title;
+    el['ov-text'].textContent = text;
+    el['ov-primary'].textContent = primary;
+    overlayAction = action;
+    el.overlay.classList.remove('hidden');
+    el['ov-primary'].focus();
+  }
+  function pauseGame() {
+    if (screen !== 'play') return;
+    screen = 'pause';
+    showOverlay('Paused', 'Glitch Hunter',
+      'Wave ' + S.wave + ' — ' + WAVES[S.wave - 1].name + ' · Score ' + S.score + ' · ' + S.hearts + ' hearts · ' + S.pylons.length + ' pylons left.',
+      'Resume', function () { screen = 'play'; el.overlay.classList.add('hidden'); });
+  }
+  function gameOver() {
+    screen = 'over';
+    saveBest();
+    store.set('continue', null);
+    burst(S.player.x, S.player.y, 40, '#2e9f8a', 300);
+    sfx.boom();
+    showOverlay('Patch scrapped', 'Game over',
+      'You reached wave ' + S.wave + ' (' + WAVES[S.wave - 1].name + ') with ' + S.score + ' points and ' + S.kills + ' glitches blasted in ' + Math.round(S.time) + ' seconds. Best (' + MODES[mode].label + '): ' + (store.get('best', {})[mode] || S.score) + '.',
+      'Patch again', function () { startGame(null); });
+    announce('Game over. Score ' + S.score + '.');
+  }
+  function victory() {
+    screen = 'over';
+    saveBest();
+    var far = store.get('furthest', 0); if (far < 6) store.set('furthest', 6);
+    store.set('continue', { mode: mode, wave: 1, score: S.score, loop: S.loop + 1 });
+    banner('GRID CLEAN!');
+    showOverlay('All six waves clear', 'Grid clean!',
+      'Patch smashed the Kernel Panic pylon and the grid hums again. Score ' + S.score + ' · ' + S.kills + ' glitches blasted · ' + Math.round(S.time) + ' seconds · ' + S.hearts + ' hearts left. Keep going into loop ' + (S.loop + 2) + ' — glitches run faster, points keep counting.',
+      'Loop ' + (S.loop + 2) + ' — faster!', function () {
+        S.loop += 1; S.wave = 1; S.hearts = Math.min(6, S.hearts + 1);
+        screen = 'play'; el.overlay.classList.add('hidden');
+        setupWave(1); saveContinue();
+      });
+    announce('Victory. The grid is clean. Score ' + S.score + '.');
+  }
+
+  /* ---------- input ---------- */
+  document.addEventListener('keydown', function (ev) {
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].indexOf(ev.code) >= 0 && screen === 'play') ev.preventDefault();
+    keys[ev.code] = true;
+    if (ev.repeat) return;
+    if (ev.code === 'Space' || ev.code === 'ShiftLeft' || ev.code === 'ShiftRight') tryWarp();
+    if (ev.code === 'Escape' || ev.code === 'KeyP') {
+      if (screen === 'play') pauseGame();
+      else if (screen === 'pause') { screen = 'play'; el.overlay.classList.add('hidden'); }
     }
+    if (ev.code === 'KeyM') toggleSound();
+    if (ev.code === 'Enter' && screen === 'start') startGame(null);
+  });
+  document.addEventListener('keyup', function (ev) { keys[ev.code] = false; });
+  document.addEventListener('visibilitychange', function () { if (document.hidden) pauseGame(); });
 
-    if(enemy[5]>5&&enemy[5]<10){
-      enemy[13]-=dt;
-      if(enemy[13]<0){ 
-        var coords = [(~~(enemy[0]/tileset)+0.5)*tileset, (~~(enemy[1]/tileset)+0.5)*tileset,enemy[5]+4];
-        scheduleSummon(coords[0], coords[1], 1, coords);
-        enemies.splice(index,1);
-        return;
-      }
+  function toLogical(ev) {
+    var r = canvas.getBoundingClientRect();
+    return { x: (ev.clientX - r.left) / r.width * W, y: (ev.clientY - r.top) / r.height * H };
+  }
+  canvas.addEventListener('pointermove', function (ev) {
+    var pt = toLogical(ev);
+    if (ev.pointerType === 'mouse') { mouse.x = pt.x; mouse.y = pt.y; mouse.seen = true; }
+    [sticks.move, sticks.aim].forEach(function (st) {
+      if (st && st.id === ev.pointerId) { st.x = pt.x; st.y = pt.y; }
+    });
+  });
+  canvas.addEventListener('pointerdown', function (ev) {
+    audio();
+    var pt = toLogical(ev);
+    if (ev.pointerType === 'mouse') {
+      mouse.x = pt.x; mouse.y = pt.y; mouse.seen = true;
+      if (ev.button === 2) tryWarp(); else mouse.down = true;
+    } else {
+      el.stage.classList.add('touch');
+      var stick = { id: ev.pointerId, ox: pt.x, oy: pt.y, x: pt.x, y: pt.y };
+      if (pt.x < W / 2 && !sticks.move) sticks.move = stick;
+      else if (!sticks.aim) sticks.aim = stick;
+      else if (!sticks.move) sticks.move = stick;
     }
+    try { canvas.setPointerCapture(ev.pointerId); } catch (e) { /* synthetic pointer */ }
+    ev.preventDefault();
+  });
+  function pointerEnd(ev) {
+    if (ev.pointerType === 'mouse') mouse.down = false;
+    if (sticks.move && sticks.move.id === ev.pointerId) sticks.move = null;
+    if (sticks.aim && sticks.aim.id === ev.pointerId) sticks.aim = null;
+  }
+  canvas.addEventListener('pointerup', pointerEnd);
+  canvas.addEventListener('pointercancel', pointerEnd);
+  canvas.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
+  el['btn-warp'].addEventListener('pointerdown', function (ev) { ev.preventDefault(); ev.stopPropagation(); tryWarp(); });
 
-    if(enemy[5]!=4){
-      enemy[0] += Math.cos(enemy[9])*t*enemy[12];
-      enemy[1] += Math.sin(enemy[9])*t*enemy[12];
-    }else{
-      // guardians moves
-      if(enemy[13][6]<1){
-        enemy[10]*=0.99;
-      }
-      enemy[15] = tileset*2*(-Math.cos(enemy[16])+1.2);
-      enemy[16]+=t/200;
-      enemy[0] = enemy[13][0]+Math.cos(enemy[9])*enemy[15];
-      enemy[1] = enemy[13][1]+Math.sin(enemy[9])*enemy[15];
+  function updateSoundBtn() {
+    el['btn-sound'].setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+    el['btn-sound'].setAttribute('aria-label', soundOn ? 'Sound on' : 'Sound off');
+  }
+  function toggleSound() { soundOn = !soundOn; store.set('sound', soundOn); updateSoundBtn(); if (soundOn) sfx.bit(); }
+  el['btn-sound'].addEventListener('click', toggleSound);
+  el['btn-pause'].addEventListener('click', function () { if (screen === 'play') pauseGame(); });
+  el['btn-play'].addEventListener('click', function () { startGame(null); });
+  el['btn-continue'].addEventListener('click', function () { var c = store.get('continue', null); if (c) startGame(c); });
+  document.querySelectorAll('.pp-seg [data-mode]').forEach(function (b) {
+    b.addEventListener('click', function () { mode = b.getAttribute('data-mode'); store.set('mode', mode); showStart(); });
+  });
+  el['ov-primary'].addEventListener('click', function () { if (overlayAction) overlayAction(); });
+  el['ov-secondary'].addEventListener('click', function () { saveBest(); showStart(); });
+
+  /* ---------- main loop: fixed 120 Hz steps ---------- */
+  var last = performance.now(), acc = 0;
+  function frame(now) {
+    requestAnimationFrame(frame);
+    var dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    if (screen === 'play' && S) {
+      acc += dt;
+      var h = 1 / 120, guard = 0;
+      while (acc >= h && guard < 16) { step(h); acc -= h; guard++; if (screen !== 'play') { acc = 0; break; } }
     }
+    if (S && screen !== 'start') draw();
+  }
+  requestAnimationFrame(frame);
+  showStart();
 
-  // spawner
-  }else{
-    enemy[9]-=t;
-    if(enemy[5]>=12)enemy[3]+=enemy[12]*t;
-    if(enemy[9]<0&&!gameOver){
-      spawns[enemy[5]](enemy);
+  /* ---------- arrange / test hooks ---------- */
+  function arrange(kind) {
+    if (screen === 'start' || !S) startGame(null);
+    screen = 'play'; el.overlay.classList.add('hidden');
+    el.start.classList.add('hidden'); el.play.classList.remove('hidden');
+    var p = S.player;
+    p.invuln = 30; p.x = 400; p.y = 330; p.aim = -0.4;
+    mouse.x = 760; mouse.y = 200; mouse.down = true;
+    if (kind === 'final') {
+      S.wave = 6; setupWave(6); p.invuln = 30; p.x = 400; p.y = 400;
+      spawnEnemy('ring', 620, 300); spawnEnemy('ring', 300, 180);
+      var t = spawnEnemy('tri', 700, 430); if (t) { t.state = 'aim'; t.stateT = 0.5; }
+      spawnEnemy('shard', 560, 470); spawnEnemy('cube', 210, 300);
+    } else if (kind === 'pylons') {
+      S.wave = 4; setupWave(4); p.invuln = 30; p.x = 480; p.y = 330;
+      S.pylons.forEach(function (py) { py.corrupt = py.corruptMax; });
+      spawnEnemy('shard', 380, 220); spawnEnemy('shard', 590, 250);
+      spawnEnemy('ring', 640, 420); spawnEnemy('cube', 300, 440);
+      var t2 = spawnEnemy('tri', 690, 180); if (t2) { t2.state = 'aim'; t2.stateT = 0.5; }
+    } else {
+      S.wave = 2; setupWave(2); p.invuln = 30; p.x = 400; p.y = 330;
+      spawnEnemy('shard', 560, 240); spawnEnemy('shard', 610, 330);
+      spawnEnemy('cube', 660, 430); spawnEnemy('shard', 300, 200);
+      spawnEnemy('shard', 520, 430); spawnEnemy('shard', 250, 420);
+      spawnEnemy('cube', 720, 220); spawnEnemy('shard', 660, 140);
+      S.pickups.push({ kind: 'bit', x: 470, y: 300, t: 0 }, { kind: 'bit', x: 510, y: 350, t: 0 }, { kind: 'rapid', x: 340, y: 430, t: 0 });
     }
-    enemy[10]+=dt*enemy[11];
-    corruptZone(enemy[0], enemy[1], enemy[10]);
+    for (var i = 0; i < 5; i++) S.bullets.push({ x: p.x + 40 + i * 46, y: p.y - 18 - i * 17, vx: 620, vy: -230, t: 0 });
+    el.banner.classList.remove('show');
+    updateHud(true);
   }
-  addItem(enemy);
-}
-
-
-// ---- gameLoop.js
-/**
-* read the last events in game, update world
-*/
-
-function die(killer){
-  play(heroDie);
-  createParticles(hero[0], hero[1], hero[2], 10, 80,6);
-  heroShape=[[], []]
-  gameOver = true;
-  sequence1.stop();
-  sequence2.stop();
-  sequence3.stop();
-  sequence4.stop();
-  buttons[0][3] = true;
-  t = dt*30;
-  checkRecord();
-  frame=0;
-}
-
-function drawPointer(){
-  if(touchMode && !(aimingByTouch && inGame())) return;
-  ctx.save();
-  ctx.beginPath();
-  setContextAtrribute(-1,2,2);
-  ctx.translate(coords[0], coords[1]);
-  setContextAtrribute(6);
-  ctx.translate(-10, -10);
-  crossLine(10,0,20);
-  ctx.stroke();
-  ctx.closePath();
-  ctx.restore();
-}
-
-function playerUdate(dt){
-  
-  // apply speed to hero movement
-  t = dt*hero[4]*(hero[8]>0?slowMotion:1);
-  // move depending on keys pressed / left stick (PewPlay: analog, same speed as the keyboard)
-  var speed = dt*hero[4]*(hero[8]>0?1.4:1);
-  if(map[Math.round(hero[1]/tileset)]&&map[Math.round(hero[1]/tileset)][Math.round(hero[0]/tileset)]==1){
-    speed-=0.5;
-  }
-  if(speed<0) speed = 0;
-  hero[0] += moveX*speed;
-  hero[1] += moveY*speed;
-  if(hero[0]<hero[2]) hero[0] = hero[2]; // hero limits
-  if(hero[1]<hero[2]) hero[1] = hero[2];
-  if(hero[0]>mapPixels - hero[2]) hero[0] = mapPixels - hero[2];
-  if(hero[1]>mapPixels - hero[2]) hero[1] = mapPixels - hero[2];
-  updateCamera();
-
-  hero[3] = getAngle([hero[0]+viewPort[0], hero[1]+viewPort[1]], coords);
-
-  hero[5]+=(t*25*(coords[2]*8+1))
-  hero[5]%=360
-
-  var killer = collideElements(hero);
-  if(killer)die(killer);
-  // if fire shots fire
-  if(coords[2]&&hero[6]<=0&&hero[8]<=0){
-    bullets.push([hero[0]+shake(1, 2+hero[7]/30), hero[1]+shake(1, 2+hero[7]/30), 2, hero[3]+shake(1, 0.05+0.001*hero[7])])
-    play(fireSounds[~~(getRandomValue(fireSounds.length))]);
-    hero[6] = 1/hero[7]; //12bullets per second  
-  }else{
-    hero[6]-=dt;
-  }
-
-  if(coords[3]&&hero[8]<=0&&hero[9]<=0){
-    play(heroSpeedUp);
-    hero[8] = 0.55;
-    hero[9] = 1.2;
-  }else{
-    hero[8]-=dt;
-    hero[9]-=dt;
-  }
-}
-
-// PewPlay: the camera follows the hero and stops ~30px past the map borders
-// (same limits as the original 800x600 view, generalized to any view size)
-function updateCamera(){
-  var margin = 30;
-  viewPort[0] = cameraAxis(FW/2 - hero[0], FW, margin);
-  viewPort[1] = cameraAxis(FH/2 - hero[1], FH, margin);
-}
-function cameraAxis(value, size, margin){
-  var min = size - mapPixels - margin, max = margin;
-  if (min > max) return (size - mapPixels) / 2;
-  return Math.max(min, Math.min(max, value));
-}
-
-function update(dt){
-
-  if(!gameOver) playerUdate(dt);
-
-  // update bullets
-  bulletsCycle: for (var i = bullets.length-1; i >= 0; i--) {
-    var bullet = bullets[i];
-    bullet[0] += Math.cos(bullet[3])*t*bullet[2]; // bullet speed *2
-    bullet[1] += Math.sin(bullet[3])*t*bullet[2];
-    if(bullet[0]<-20||bullet[0]>mapPixels+20||bullet[1]<-20||bullet[1]>mapPixels+20) bullets.splice(i,1);
-
-    var enemy = collideElements(bullet);
-    if(enemy){
-      if(--enemy[6]>0){
-        createParticles(bullet[0], bullet[1], -bullet[3], 2,10,9);
-      }
-      bullets.splice(i,1);
-      enemy[4]=200
-      if(enemy[5]>9)
-      play(hitSounds[~~(getRandomValue(hitSounds.length))]);
+  window.GlitchHunter = {
+    arrange: arrange,
+    start: function (m) { if (m && MODES[m]) { mode = m; store.set('mode', mode); } startGame(null); },
+    state: function () {
+      if (!S) return { screen: screen };
+      return {
+        screen: screen, mode: mode, wave: S.wave, loop: S.loop, score: S.score,
+        hearts: S.hearts, bits: S.bits, kills: S.kills,
+        enemies: S.enemies.length, pylons: S.pylons.length, bullets: S.bullets.length,
+        pickups: S.pickups.length, waveState: S.waveState,
+        px: Math.round(S.player.x), py: Math.round(S.player.y),
+        warpCd: +S.player.warpCd.toFixed(2), invuln: +S.player.invuln.toFixed(2),
+        slow: S.player.slow, rapid: +S.player.rapid.toFixed(1)
+      };
+    },
+    debug: {
+      spawn: function (kind, x, y) { return !!spawnEnemy(kind, x, y); },
+      hurt: function () { S.player.invuln = 0; hurtPlayer(S.player.x + 40, S.player.y); },
+      warp: tryWarp,
+      setHearts: function (n) { S.hearts = n; updateHud(true); },
+      killPylons: function () { while (S.pylons.length) destroyPylon(0); },
+      killEnemies: function () { while (S.enemies.length) killEnemy(0, true); },
+      setWave: function (w) { S.wave = w; setupWave(w); },
+      giveBits: function (n) { for (var i = 0; i < n; i++) collectPickup({ kind: 'bit', x: S.player.x, y: S.player.y, t: 0 }); },
+      setPos: function (x, y) { S.player.x = x; S.player.y = y; },
+      pylonPos: function () { return S.pylons.map(function (py) { return { x: Math.round(py.x), y: Math.round(py.y), corrupt: Math.round(py.corrupt) }; }); }
     }
-  }
-
-  //update particles
-  for(var i=0;i<particles.length;i++){
-    var particle = particles[i];
-    particle[0] += Math.cos(particle[2])*getRandomValue(3,2);
-    particle[1] += Math.sin(particle[2])*getRandomValue(3,2);
-    if(--particle[3]<0) particles.splice(i,1)
-  }
-
-  // update enemies 
-  if(totemDieShakes>0)totemDieShakes-=0.1;
-  spatialhashing = {};
-  for (var i = enemies.length-1; i >=0; i--) {
-    updateEnemy(enemies[i], i);
-  }
-  updateTrigger();
-  updateSummons();
-}
-
-function shake(cond, val){
-  return cond?getRandomValue(val*2,-val):0;
-}
-
-/**
-helper function to draw paths. 
-*/
-function path(xpts, ypts, size){
-  ctx.moveTo(xpts[0]*size, ypts[0]*size);
-  for (var i = 1; i<xpts.length; i++) {
-    ctx.lineTo(xpts[i]*size, ypts[i]*size);
-  }
-  ctx.lineTo(xpts[0]*size, ypts[0]*size);
-}
-
-function createParticles(x, y, angle, many, life, color){
-  for (var h = -many; h < many; h++) {
-    particles.push([x, y, getRandomValue(particleZ*h,angle), life||60, color]);
-  }
-}
-
-
-function draw(t){
-  // draw map
-  //some random points 
-  setContextAtrribute(7,1);
-  ctx.fillRect(0,0,FW, FH);
-  setRandomColor(180,0, 185,0,185,0,0,1);
-  for(var i=0;i<6;i++)
-    ctx.fillRect(~~(getRandomValue(FW)), ~~(getRandomValue(FH)), 2, 2);
-  
-  // draw map 
-  ctx.save()
-  var gridSize = H/mapSize
-  ctx.beginPath();
-  shakeScreen = !gameOver?[shake(coords[2]||totemDieShakes>0, totemDieShakes+2), shake(coords[2]||totemDieShakes>0, totemDieShakes+2)]:[0,0];
-  setContextAtrribute(-1,1,'rgba(7,8,12,'+ (0.2-(hero[8]>0?0.1:0)) +')');
-  ctx.translate(viewPort[0]+shakeScreen[0], viewPort[1]+shakeScreen[1]);
-  ctx.fillRect(0, 0, mapPixels, mapPixels);
-
-  setContextAtrribute(1);
-  ctx.beginPath();
-  for(var i = 0; i <= mapSize; i++){
-    crossLine(i*tileset-0.5, 0, mapPixels);
-  }
-  ctx.stroke();
-  ctx.beginPath();
-  setContextAtrribute(5);
-  for(var i = 0; i <= mapSize; i++){
-    crossLine(i*tileset+0.5, 0, mapPixels);
-  }
-  ctx.stroke();
-  ctx.restore();
-
-  // draw corruption 
-  ctx.save();
-  ctx.beginPath();
-  setContextAtrribute(8,1);  //fillstyle
-  setContextAtrribute(2);    //stroke style
-  for (var j = 0; j < mapSize; j++) {
-    for (var i = 0; i < mapSize; i++) {
-      if(map[j][i]==0) continue;
-      ctx.fillRect(i*tileset+viewPort[0]+shakeScreen[0], j*tileset+viewPort[1]+shakeScreen[1], tileset, tileset);
-      ctx.strokeRect(i*tileset+viewPort[0]+shakeScreen[0]-0.5, j*tileset+viewPort[1]+shakeScreen[1]-0.5, tileset+2, tileset+2);
-      //ctx.strokeRect(i*tileset+viewPort[0]+shakeScreen[0]+1.5, j*tileset+viewPort[1]+shakeScreen[1]+1.5, tileset-2, tileset-2);
-    }
-  }
-  ctx.stroke();
-  ctx.beginPath();
-  setContextAtrribute(2);
-  for (var j = 0; j < mapSize; j++) {
-    for (var i = 0; i < mapSize; i++) {
-      if(map[j][i]==0) continue;
-      ctx.strokeRect(i*tileset+viewPort[0]+shakeScreen[0]+0.5, j*tileset+viewPort[1]+shakeScreen[1]+0.5, tileset, tileset);
-    }
-  }
-  ctx.fill();
-  ctx.closePath();
-  ctx.restore();
-
-  // draw summons 
-  ctx.save();
-  drawSummons();
-  ctx.restore();
-
-  // draw hero
-  ctx.save();
-  ctx.translate(hero[0] + viewPort[0], hero[1] + viewPort[1]);
-  ctx.rotate(hero[3]+Math.PI/2);
-  // strokeWidth to 3
-  setContextAtrribute(-1,2,2);
-  // strokeStyle to colors[6]
-  setContextAtrribute(6);
-  ctx.beginPath();
-  path(heroShape[0], heroShape[1],hero[2]);
-  ctx.closePath();
-  ctx.stroke();
-  ctx.restore();
-
-  // draw enemies
-  ctx.save();
-  for (var i = 0; i < enemies.length; i++) {
-    drawEnemy(enemies[i])
-  }
-  ctx.closePath();
-  ctx.restore();
-
-  // draw bullets 
-  ctx.save();
-  setContextAtrribute(9,1);//fill
-  for (var i = 0; i < bullets.length; i++) {
-    var bullet = bullets[i];
-    if(bullet[0]+viewPort[0]<20||bullet[0]+viewPort[0]>W-20||bullet[1]+viewPort[1]<20||bullet[1]+viewPort[1]>H-20) continue
-    ctx.beginPath();
-    ctx.arc(bullet[0]+viewPort[0], bullet[1]+viewPort[1], bullet[2], 0, 2 * Math.PI, false);
-    ctx.closePath();
-    ctx.fill();
-  }
-  ctx.restore();
-
-
-  //draw particles 
-  ctx.save();
-  //setRandomColor(125,50, 125,50,125,50,0,1);
-//  setContextAtrribute(1)
-  for (var i = 0; i < particles.length; i++) {
-    var particle = particles[i];
-    if(particle[0]+viewPort[0]<5||particle[0]+viewPort[0]>W-5||particle[1]+viewPort[1]<5||particle[1]+viewPort[1]>H-5) continue
-    ctx.beginPath();
-    //ctx.globalAlpha = particle[3]/100;
-    setContextAtrribute(particle[4],1);
-    //setRandomColor(125,particle[4], 125,particle[5],125,particle[6],0,particle[3]/100);
-    ctx.arc(particle[0]+viewPort[0]+shakeScreen[0], particle[1]+viewPort[1]+shakeScreen[1], 2, 0, 2 * Math.PI, false);
-    ctx.closePath();
-    ctx.fill();
-  }
-  ctx.restore();
-
-  // ui
-  ctx.save();
-  displayWord(message, FW/2+1, FH-99, fitWordSize(message, 14, FW-40), [26,21,21]);
-  if(gameOver){
-    setContextAtrribute(22,1);
-    ctx.fillRect(0,0,FW, FH);
-    var cy = FH/2;
-    if(godMode){
-      displayWord('evil mode', FW/2, cy-220,22, [0,16]);
-    }
-    if(newRecord){
-      displayWord('-new record-', FW/2, cy-60,22, [10,18]);
-    }else{
-      displayWord('game over', FW/2, cy-60,20, [0,13]);
-    }
-    displayWord(score.toFixed(0), FW/2, cy-140,newRecord?20:16, [0,9]);
-    if(!newRecord && record>0){
-      displayWord('best '+record.toFixed(0), FW/2, cy+20+BH+30, 9, [24,3]);
-    }
-  }else{
-    //wave
-    displayWord(wave>6?'evil':(wave+'/6'), FW/2, 60,9, [0,3]);
-    //score
-    displayWord(score.toFixed(0), FW-50, 60,18, [32,9],1);
-    //record
-    var lrd = score>record?'record':record.toFixed(0);
-    displayWord(lrd, FW-50, 110,9, [24,3],1);
-  }
-  ctx.restore();
-
-}
-
-// PewPlay: fixed 60 Hz game steps (the original advanced some counters once per
-// rendered frame, so it ran faster on 120 Hz screens), rendering once per frame,
-// paused while the page is hidden.
-var STEP = 1/60;
-var lastTime = 0, accumulator = 0, running = true, rafId = 0;
-
-function step(){
-  dt = STEP;
-  frame++;
-  applyInput();
-
-  // update changes
-  if(splashScreen)updateSplash(dt);
-  else if(bannerEndMessage)updateEnds();
-  else if(GLITCHS[6]<0)update(dt);
-  if(!splashScreen) updateCamera();
-
-  if(splashScreen||gameOver){
-    switch(frame){
-      case 240:
-      case 280:
-      case 500:
-      randomGlitch();
-      play(openingGlitch);
-      break;
-      case 700:
-      frame=0;
-      break;
-    }
-  }
-
-  if(fade>0){
-    fade+=0.05;
-    if(fade>0.5&&fade<0.55)play(gameStarts);
-  }
-  if(fade>1){
-    splashScreen=false;
-    fade=0;
-    controlHelp=false;
-    init();
-  }
-  bannerScreen = bannerCounter>0;
-  if(bannerScreen){
-    bannerCounter-=1;
-  }
-  tickGlitches();
-  if(!gameOver&&!splashScreen) score += dt*1000*(hero[8]>0?slowMotion:1);
-}
-
-function render(){
-  //update buttons
-  updateButtons();
-  refreshTouchUI();
-
-  ctx.setTransform(RS,0,0,RS,0,0);
-  ctx.save();
-  // draw game
-  if(splashScreen)drawSplash();
-  else if(!bannerScreen) draw(dt);
-
-  // draw buttons
-  if(!bannerScreen&&!bannerEndMessage)drawPointer();
-  ctx.save();
-  drawButtons();
-  ctx.restore();
-  if(bannerScreen)drawBanner();
-  else if(bannerEndMessage)drawBannerEnds();
-
-  if(fade>0&&fade<1){
-    setContextAtrribute(-1,1,'rgba(220,220,220,'+fade+')');
-    ctx.fillRect(0,0,FW, FH);
-  }
-  ctx.restore();
-
-  // webgl postprocessing
-  drawPostProcessing();
-}
-
-function loop(time){
-  rafId = 0;
-  if(!running) return;
-  if(!lastTime) lastTime = time;
-  accumulator += Math.min(0.25, (time-lastTime)/1000);
-  lastTime = time;
-  var steps = 0;
-  while(accumulator >= STEP && steps < 4){
-    step();
-    accumulator -= STEP;
-    steps++;
-  }
-  if(steps == 4) accumulator = 0;
-  render();
-  rafId = requestAnimationFrame(loop);
-}
-
-function pauseGame(){
-  running = false;
-  releaseAll();
-  if(rafId) cancelAnimationFrame(rafId);
-  rafId = 0;
-  if(audioCtx && audioCtx.state === 'running') audioCtx.suspend().catch(function(){});
-}
-function resumeGame(){
-  if(running) return;
-  running = true;
-  lastTime = 0;
-  accumulator = 0;
-  if(audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(function(){});
-  if(!rafId) rafId = requestAnimationFrame(loop);
-}
-document.addEventListener('visibilitychange', function(){
-  if(document.hidden) pauseGame(); else resumeGame();
-});
-
-layoutListeners.push(positionTouchUI);
-window.addEventListener('resize', resize);
-window.addEventListener('orientationchange', function(){ setTimeout(resize, 150); });
-resize();
-refreshControlTexts();
-refreshTouchUI();
-rafId = requestAnimationFrame(loop);
-
-}());
+  };
+})();
