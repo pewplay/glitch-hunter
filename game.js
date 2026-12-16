@@ -1,13 +1,34 @@
 /* Glitch Hunter — an original PewPlay twin-stick arena shooter.
    Patch the repair bot vs geometric glitches and the pylons that summon them.
-   Everything (code, shapes, sounds, texts) is drawn/composed from code. */
+   Everything (code, shapes, sounds, texts) is drawn/composed from code.
+   Zero-bar shell in Patch's colours (cream graph paper, navy, coral, teal,
+   gold): the 960x600 arena is letterboxed full-bleed by the canvas, mode
+   top-left, big scoreboard top-centre with the warp meter, red fullscreen
+   + pause/sound top-right also in the menu, ghost twin sticks and a round
+   WARP button on touch only, semitransparent at rest. */
 (function () {
   'use strict';
 
   var W = 960, H = 600;
   var canvas = document.getElementById('game');
   var ctx = canvas.getContext('2d');
-  canvas.width = W; canvas.height = H;
+  /* full-bleed view: the logical 960x600 arena is scaled to fit and
+     centred (a touch high in portrait, leaving thumb room below);
+     the grid paper fills the rest of the screen. */
+  var view = { k: 1, ox: 0, oy: 0, cw: W, ch: H, dpr: 1 };
+  function resize() {
+    var r = canvas.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    view.dpr = Math.min(2, window.devicePixelRatio || 1);
+    view.cw = r.width; view.ch = r.height;
+    canvas.width = Math.round(r.width * view.dpr);
+    canvas.height = Math.round(r.height * view.dpr);
+    view.k = Math.min(r.width / W, r.height / H);
+    view.ox = (r.width - W * view.k) / 2;
+    var portrait = r.height > r.width;
+    view.oy = (r.height - H * view.k) * (portrait ? 0.42 : 0.5);
+  }
+  window.addEventListener('resize', resize);
   var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   var store = {
@@ -408,7 +429,7 @@
   function killEnemy(idx, byPlayer) {
     var e = S.enemies[idx];
     S.enemies.splice(idx, 1);
-    burst(e.x, e.y, e.kind === 'cube' ? 22 : 12, e.kind === 'cube' ? '#7fd4e8' : e.kind === 'tri' ? '#c9b8ff' : e.kind === 'ring' ? '#ffd166' : '#ff5d8f', 210);
+    burst(e.x, e.y, e.kind === 'cube' ? 22 : 12, e.kind === 'cube' ? '#7fd4e8' : e.kind === 'tri' ? '#ff9f43' : e.kind === 'ring' ? '#ffd166' : '#ff5d8f', 210);
     if (byPlayer) {
       S.kills += 1;
       addScore(KIND[e.kind].pts, e.x, e.y - 14);
@@ -501,7 +522,17 @@
   }
   function draw() {
     var c = pal(), p = S.player;
+    /* graph paper over the whole screen, arena letterboxed on top */
+    ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+    ctx.fillStyle = c.bg; ctx.fillRect(0, 0, view.cw, view.ch);
+    ctx.strokeStyle = c.grid; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    for (var px = (view.ox % 60); px < view.cw; px += 60) { ctx.moveTo(px, 0); ctx.lineTo(px, view.ch); }
+    for (var py2 = (view.oy % 60); py2 < view.ch; py2 += 60) { ctx.moveTo(0, py2); ctx.lineTo(view.cw, py2); }
+    ctx.stroke();
     ctx.save();
+    ctx.translate(view.ox, view.oy); ctx.scale(view.k, view.k);
+    ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();
     if (S.shake > 0) ctx.translate((Math.random() - 0.5) * S.shake, (Math.random() - 0.5) * S.shake);
     ctx.fillStyle = c.bg; ctx.fillRect(-14, -14, W + 28, H + 28);
     ctx.strokeStyle = c.grid; ctx.lineWidth = 1.4;
@@ -509,7 +540,6 @@
     for (var gx = 60; gx < W; gx += 60) { ctx.moveTo(gx, 0); ctx.lineTo(gx, H); }
     for (var gy = 60; gy < H; gy += 60) { ctx.moveTo(0, gy); ctx.lineTo(W, gy); }
     ctx.stroke();
-    ctx.strokeStyle = c.edge; ctx.lineWidth = 4; ctx.strokeRect(2, 2, W - 4, H - 4);
 
     /* corruption zones: hatched disc + ✕ ring, slows Patch */
     S.pylons.forEach(function (py) {
@@ -579,11 +609,11 @@
     S.enemies.forEach(function (e) {
       if (e.kind === 'tri' && e.state === 'aim') {
         ctx.save();
-        ctx.strokeStyle = '#c9b8ff'; ctx.lineWidth = 3; ctx.setLineDash([9, 8]);
+        ctx.strokeStyle = '#ff9f43'; ctx.lineWidth = 3; ctx.setLineDash([9, 8]);
         ctx.beginPath(); ctx.moveTo(e.x, e.y);
         ctx.lineTo(e.x + e.aimX * 240, e.y + e.aimY * 240); ctx.stroke();
         ctx.setLineDash([]);
-        ctx.fillStyle = '#c9b8ff'; ctx.font = '900 24px system-ui, sans-serif'; ctx.textAlign = 'center';
+        ctx.fillStyle = '#ff9f43'; ctx.font = '900 24px system-ui, sans-serif'; ctx.textAlign = 'center';
         ctx.fillText('!', e.x, e.y - e.r - 10);
         ctx.restore();
       }
@@ -603,7 +633,7 @@
       } else {
         var rot = e.kind === 'tri' ? Math.atan2(e.vy, e.vx) : (reduced ? 0.4 : e.spin * 0.6);
         drawShape(e.kind, e.x, e.y, e.r, rot,
-          e.kind === 'cube' ? '#7fd4e8' : e.kind === 'tri' ? '#c9b8ff' : '#ff5d8f', e.flash);
+          e.kind === 'cube' ? '#7fd4e8' : e.kind === 'tri' ? '#ff9f43' : '#ff5d8f', e.flash);
       }
       if (e.maxHp > 2 && e.hp < e.maxHp) {
         ctx.fillStyle = dark() ? 'rgba(255,255,255,.25)' : 'rgba(35,42,82,.25)';
@@ -687,25 +717,16 @@
       ctx.restore();
     });
 
-    /* warp meter, labelled */
-    var frac2 = p.warpCd <= 0 ? 1 : 1 - p.warpCd / 2.2;
-    ctx.save();
-    ctx.fillStyle = dark() ? 'rgba(10,14,34,.66)' : 'rgba(255,255,255,.75)';
-    ctx.beginPath(); ctx.roundRect(14, H - 46, 196, 32, 9); ctx.fill();
-    ctx.fillStyle = c.ink; ctx.font = '800 13px system-ui, sans-serif'; ctx.textAlign = 'left';
-    ctx.fillText('WARP', 24, H - 25);
-    ctx.fillStyle = dark() ? 'rgba(255,255,255,.22)' : 'rgba(35,42,82,.22)';
-    ctx.fillRect(76, H - 36, 92, 12);
-    ctx.fillStyle = frac2 >= 1 ? '#ffd166' : '#8fa3e8';
-    ctx.fillRect(76, H - 36, 92 * frac2, 12);
-    ctx.fillStyle = c.ink; ctx.font = '800 12px system-ui, sans-serif';
-    ctx.fillText(Math.round(frac2 * 100) + '%', 174, H - 25);
-    ctx.restore();
-
     if (S.flash > 0) {
       ctx.fillStyle = 'rgba(255,93,143,' + (S.flash * 0.28) + ')';
       ctx.fillRect(-14, -14, W + 28, H + 28);
     }
+    ctx.restore();
+    /* arena edge, drawn unclipped so the border is never cut */
+    ctx.save();
+    ctx.translate(view.ox, view.oy); ctx.scale(view.k, view.k);
+    ctx.strokeStyle = c.edge; ctx.lineWidth = 4 / view.k + 1.5;
+    ctx.strokeRect(0, 0, W, H);
     ctx.restore();
   }
 
@@ -713,7 +734,9 @@
   var el = {};
   ['stat-score', 'stat-hearts', 'stat-wave', 'stat-pylons', 'stat-bits', 'banner', 'live',
    'start', 'play', 'overlay', 'ov-title', 'ov-name', 'ov-text', 'ov-primary', 'ov-secondary',
-   'btn-play', 'btn-continue', 'record', 'btn-pause', 'btn-sound', 'btn-warp', 'stage']
+   'btn-play', 'btn-continue', 'record', 'btn-pause', 'btn-sound', 'btn-warp', 'stage',
+   'hud-mode', 'hud-mode-name', 'hud-mode-sub', 'scoreboard', 'btn-fullscreen',
+   'warp-fill', 'warp-pct', 'stick-ghosts', 'ghost-move', 'ghost-aim']
     .forEach(function (id) { el[id] = document.getElementById(id); });
   var hudCache = {};
   function setText(id, v) { if (hudCache[id] !== v) { hudCache[id] = v; el[id].textContent = v; } }
@@ -724,7 +747,27 @@
     setText('stat-wave', S.wave + '/6' + (S.loop ? ' ·L' + (S.loop + 1) : ''));
     setText('stat-pylons', String(S.pylons.length));
     setText('stat-bits', S.bits + '/12');
+    setText('hud-mode-name', MODES[mode].label);
+    setText('hud-mode-sub', 'Wave ' + S.wave + '/6 · ' + WAVES[S.wave - 1].name +
+      (S.loop ? ' · loop ' + (S.loop + 1) : ''));
     if (force) hudCache = hudCache; // values above already pushed
+  }
+  var touchMode = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  function syncChrome() {
+    var inGame = screen !== 'start';
+    el['hud-mode'].classList.toggle('hidden', !inGame);
+    el.scoreboard.classList.toggle('hidden', !inGame);
+    el['btn-pause'].classList.toggle('hidden', !inGame);
+    el.stage.classList.toggle('touch', inGame && touchMode);
+    el['stick-ghosts'].classList.toggle('hidden', !(inGame && touchMode));
+    el['ghost-move'].style.opacity = sticks.move ? '0' : '';
+    el['ghost-aim'].style.opacity = sticks.aim ? '0' : '';
+    if (S) {
+      var frac = S.player.warpCd <= 0 ? 1 : 1 - S.player.warpCd / 2.2;
+      el['warp-fill'].style.width = Math.round(frac * 100) + '%';
+      el['warp-fill'].style.background = frac >= 1 ? '#f2b632' : '#8fa3e8';
+      setText('warp-pct', Math.round(frac * 100) + '%');
+    }
   }
   var bannerTimer = null;
   function banner(text) {
@@ -755,6 +798,7 @@
     if (far) parts.push('Furthest wave: ' + far + '/6');
     el.record.textContent = parts.join(' · ');
     updateSoundBtn();
+    syncChrome();
   }
   function startGame(cont) {
     audio();
@@ -765,7 +809,9 @@
     el.start.classList.add('hidden');
     el.overlay.classList.add('hidden');
     el.play.classList.remove('hidden');
+    resize();
     updateHud(true);
+    syncChrome();
   }
   var overlayAction = null;
   function showOverlay(eyebrow, title, text, primary, action) {
@@ -818,6 +864,7 @@
     if (ev.repeat) return;
     if (ev.code === 'Space' || ev.code === 'ShiftLeft' || ev.code === 'ShiftRight') tryWarp();
     if (ev.code === 'Escape' || ev.code === 'KeyP') {
+      if (ev.code === 'Escape' && fsElement()) return; // Esc leaves fullscreen, no pause
       if (screen === 'play') pauseGame();
       else if (screen === 'pause') { screen = 'play'; el.overlay.classList.add('hidden'); }
     }
@@ -829,7 +876,10 @@
 
   function toLogical(ev) {
     var r = canvas.getBoundingClientRect();
-    return { x: (ev.clientX - r.left) / r.width * W, y: (ev.clientY - r.top) / r.height * H };
+    return {
+      x: clamp((ev.clientX - r.left - view.ox) / view.k, 0, W),
+      y: clamp((ev.clientY - r.top - view.oy) / view.k, 0, H)
+    };
   }
   canvas.addEventListener('pointermove', function (ev) {
     var pt = toLogical(ev);
@@ -845,7 +895,7 @@
       mouse.x = pt.x; mouse.y = pt.y; mouse.seen = true;
       if (ev.button === 2) tryWarp(); else mouse.down = true;
     } else {
-      el.stage.classList.add('touch');
+      touchMode = true; syncChrome();
       var stick = { id: ev.pointerId, ox: pt.x, oy: pt.y, x: pt.x, y: pt.y };
       if (pt.x < W / 2 && !sticks.move) sticks.move = stick;
       else if (!sticks.aim) sticks.aim = stick;
@@ -890,8 +940,34 @@
       var h = 1 / 120, guard = 0;
       while (acc >= h && guard < 16) { step(h); acc -= h; guard++; if (screen !== 'play') { acc = 0; break; } }
     }
-    if (S && screen !== 'start') draw();
+    if (S && screen !== 'start') { draw(); syncChrome(); }
   }
+  /* fullscreen: red button inside the game, also in the menu.
+     iPhone Safari has no element fullscreen: the button stays hidden.
+     If the request is refused (iframe without allowfullscreen) it hides. */
+  function fsElement() { return document.fullscreenElement || document.webkitFullscreenElement || null; }
+  function fsSupported() {
+    var docEl = document.documentElement;
+    return !!((document.fullscreenEnabled || document.webkitFullscreenEnabled) &&
+              (docEl.requestFullscreen || docEl.webkitRequestFullscreen));
+  }
+  function syncFs() { el['btn-fullscreen'].setAttribute('aria-label', fsElement() ? 'Exit fullscreen' : 'Enter fullscreen'); }
+  if (!fsSupported()) el['btn-fullscreen'].classList.add('hidden');
+  document.addEventListener('fullscreenchange', function () { syncFs(); resize(); });
+  document.addEventListener('webkitfullscreenchange', function () { syncFs(); resize(); });
+  el['btn-fullscreen'].addEventListener('click', function (ev) {
+    ev.currentTarget.blur();
+    try {
+      var pr;
+      if (fsElement()) pr = document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen();
+      else {
+        var docEl = document.documentElement;
+        pr = docEl.requestFullscreen ? docEl.requestFullscreen() : docEl.webkitRequestFullscreen();
+      }
+      if (pr && pr.catch) pr.catch(function () { el['btn-fullscreen'].classList.add('hidden'); });
+    } catch (err) { el['btn-fullscreen'].classList.add('hidden'); }
+  });
+  resize();
   requestAnimationFrame(frame);
   showStart();
 
@@ -900,6 +976,7 @@
     if (screen === 'start' || !S) startGame(null);
     screen = 'play'; el.overlay.classList.add('hidden');
     el.start.classList.add('hidden'); el.play.classList.remove('hidden');
+    resize(); syncChrome();
     var p = S.player;
     p.invuln = 30; p.x = 400; p.y = 330; p.aim = -0.4;
     mouse.x = 760; mouse.y = 200; mouse.down = true;
