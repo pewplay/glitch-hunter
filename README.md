@@ -6,7 +6,7 @@ Blast geometric glitches, smash the corruption pylons that summon them and survi
 
 ## How to play
 
-Move with WASD or the arrow keys, aim and hold to fire with the mouse (or fire with IJKL). Destroy every corruption pylon and clear the remaining glitches to finish a wave. Space or right-click warp-dashes while time slows, but you cannot fire mid-warp. Collect gold bits: 12 mend a heart. On touch, the left thumb moves and the right thumb aims and fires.
+Move with WASD or the arrow keys, aim and hold to fire with the mouse (or fire with IJKL). The mode sits top-left and the big scoreboard top-centre shows hearts, bits, score, the warp meter, wave and pylons left. Destroy every corruption pylon and clear the remaining glitches to finish a wave. Space or right-click warp-dashes while time slows, but you cannot fire mid-warp. Collect gold bits: 12 mend a heart. On touch, the left thumb moves and the right thumb aims and fires (ghost rings mark the sticks, semitransparent at rest) and the round coral WARP button bottom-right dashes. The red button top-right toggles fullscreen, also in the menu; Esc leaves fullscreen first, then pauses.
 
 | Input | Action |
 |---|---|
@@ -15,8 +15,9 @@ Move with WASD or the arrow keys, aim and hold to fire with the mouse (or fire w
 | IJKL | Aim and fire (keyboard only) |
 | Space / Right click | Warp dash (time slows) |
 | Left thumb (touch) | Move with the virtual stick |
-| Right thumb + WARP button | Aim and fire, warp dash |
-| Esc or P | Pause and resume |
+| Right thumb + WARP button | Aim and fire, warp dash (touch) |
+| Esc or P | Pause and resume (Esc leaves fullscreen first) |
+| Red button top-right | Fullscreen on or off |
 | M | Sound on or off |
 
 ## Run it locally
