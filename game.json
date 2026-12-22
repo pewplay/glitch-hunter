@@ -43,9 +43,18 @@
     }
   ],
   "cover": "cover.png",
-  "description": "Blast geometric glitches, smash the corruption pylons that summon them and survive six waves as Patch the repair bot in this free twin-stick arena shooter.",
+  "seoTitle": "Glitch Hunter: Free Neon Twin-Stick Shooter",
+  "description": "Glitch Hunter is a free online twin-stick shooter: blast geometric glitches, smash corruption pylons and survive six waves as Patch the repair bot.",
   "draft": false,
   "faq": [
+    {
+      "question": "How do you beat the waves in Glitch Hunter?",
+      "answer": "Destroy the pylons first, because they keep summoning glitches and spreading corruption. Their shockwave also clears nearby enemies. Keep the warp dash for moments when the swarm is about to touch you."
+    },
+    {
+      "question": "How many waves are there in Glitch Hunter?",
+      "answer": "There are six waves, running from Static to the Kernel Panic and its grand pylon. After that the game loops into faster rounds while your score keeps counting."
+    },
     {
       "answer": "Yes, it is completely free and runs in your browser with nothing to install.",
       "question": "Is Glitch Hunter free to play?"
@@ -67,7 +76,7 @@
       "question": "I am colorblind. Can I still play?"
     }
   ],
-  "howToPlay": "Move with WASD or the arrow keys, aim and hold to fire with the mouse (or fire with IJKL). The mode sits top-left and the big scoreboard top-centre shows hearts, bits, score, the warp meter, wave and pylons left. Destroy every corruption pylon and clear the remaining glitches to finish a wave. Space or right-click warp-dashes while time slows, but you cannot fire mid-warp. Collect gold bits: 12 mend a heart. On touch, the left thumb moves and the right thumb aims and fires (ghost rings mark the sticks, semitransparent at rest) and the round coral WARP button bottom-right dashes. The red button top-right toggles fullscreen, also in the menu; Esc leaves fullscreen first, then pauses.",
+  "howToPlay": "In Glitch Hunter, you guide Patch the repair bot to destroy corruption pylons and clear the glitches in a neon arena. Move with WASD or the arrows, and aim and fire with the mouse or IJKL. On touch, the left thumb moves and the right thumb aims and fires. Space, right-click or the WARP button dashes while time slows, but you cannot fire mid-warp. Hatched corruption slows you down.\n\nDestroy every pylon and the remaining glitches to finish a wave. Collect gold bits, since 12 mend a heart, and grab star cells for rapid fire. Survive six waves to reach faster loops. Gentle gives five hearts and wave retries, Classic gives three hearts, and Overclock is faster and pays 1.5x points.",
   "orientation": "any",
   "playMode": "SinglePlayer",
   "screenshots": [
